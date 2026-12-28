@@ -1,0 +1,50 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Commands
+
+Dependencies live in `venv/`; the system `python3` does not have them.
+
+```bash
+source venv/bin/activate
+pip install -r requirements.txt
+
+# Run
+python image_similarity_checker.py /path/to/images [--threshold 5] [--show-unique] [--output report.txt]
+
+# Lint: the only CI check (Python 3.11-3.14, must score >= 8.0). pylint is not in requirements.txt.
+pip install pylint
+pylint $(git ls-files '*.py') --fail-under=8.0
+
+# SonarQube scan. Commit first: the project version is the HEAD short SHA.
+# Needs SONAR_HOST_URL and SONAR_TOKEN (env, ./.env.sonar or ~/.config/sonarqube/env).
+scripts/sonar.sh
+```
+
+There is no test suite, so `scripts/sonar.sh` uploads no coverage (its `EXTRA` variable is the placeholder for it). Verify changes by running the CLI against a scratch directory of images.
+
+## Architecture
+
+A single-command CLI. All logic is in `image_similarity_checker.py`; `models/` holds only the default extension list and the `ReportData` namedtuple. `main()` runs a linear pipeline:
+
+1. `_validate_and_prepare_args` prints an error and returns `None` on invalid input (`main` then just returns, so the exit code is still 0). Otherwise it returns a positional tuple that `main` unpacks.
+2. `find_images` walks the tree, pruning excluded directories.
+3. `_calculate_hashes` computes a DCT-based pHash per image as a hex string. Unreadable images are logged and skipped, so "Total images processed" counts hashed images, not found ones.
+4. `_group_images_by_similarity` compares every pair (O(n²)) on binary-string hashes and merges matches with union-find.
+5. `_generate_report` logs the report.
+6. `_move_similar_groups` runs only with `--move-to`, and must stay after the report, which reads file sizes from the original paths.
+7. `_save_report` writes everything logged so far to `--output`. It runs last (in a `finally`) so the file includes the moves.
+
+Things that are easy to miss:
+
+- Grouping is transitive, but the reported similarity is relative to the group's root. A group member can therefore be further from the root than `--threshold`.
+- `groups` includes singletons (the unique images); anything consuming it must filter on `len(paths) > 1`.
+- Output goes through the `log` closure in `main`, which prints and also appends to `report_lines`. Use `log` rather than `print` for anything that belongs in the saved report.
+- `--exclude` paths resolve relative to the target directory, while `--output` and `--move-to` resolve relative to the current directory. The `--move-to` directory is automatically added to the exclusions, so it is rejected if it is the target directory or one of its parents.
+
+## Constraints
+
+- Keep `Pillow>=13.0.0`: it fixes vulnerabilities triggered by crafted image files, and this tool opens every image it scans. This is also why Python 3.11 is the minimum version.
+- `README.md` documents each CLI option; update it when flags or report output change.
+- The GitHub repo has no `kind/*` or `priority/*` labels, only the GitHub defaults plus `refactor`.
