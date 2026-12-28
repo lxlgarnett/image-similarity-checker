@@ -5,6 +5,8 @@ import argparse
 from collections import defaultdict
 from itertools import combinations
 import os
+import re
+import shutil
 
 import numpy as np
 from PIL import Image
@@ -12,6 +14,14 @@ import scipy.fftpack
 
 from models.data_classes import ReportData
 from models.constants import DEFAULT_IMAGE_EXTENSIONS
+
+
+def _is_within(path: str, parent: str) -> bool:
+    """Returns True if path is parent itself or located inside it."""
+    try:
+        return os.path.commonpath([path, parent]) == parent
+    except ValueError:  # e.g., different drives on Windows
+        return False
 
 
 def find_images(directory: str, extensions=None, exclude_paths=None):
@@ -35,8 +45,7 @@ def find_images(directory: str, extensions=None, exclude_paths=None):
             d
             for d in dirs
             if not any(
-                os.path.commonpath([os.path.join(root, d), exclude_dir])
-                == exclude_dir
+                _is_within(os.path.join(root, d), exclude_dir)
                 for exclude_dir in excluded
             )
         ]
@@ -86,6 +95,76 @@ def phash_hex(image: Image.Image, hash_size: int = 8, highfreq_factor: int = 4) 
         hex_str += f"{int(b, 2):x}"
 
     return hex_str
+
+
+def format_size(path: str) -> str:
+    """Returns a human-readable file size (e.g., '1.25 MB'), or 'unknown size'."""
+    try:
+        size = float(os.path.getsize(path))
+    except OSError:
+        return "unknown size"
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{int(size)} B" if unit == "B" else f"{size:.2f} {unit}"
+        size /= 1024
+    return f"{size:.2f} GB"
+
+
+def _unique_destination(directory: str, filename: str) -> str:
+    """Returns a path in directory that does not collide with an existing file."""
+    base, ext = os.path.splitext(filename)
+    candidate = os.path.join(directory, filename)
+    counter = 1
+    while os.path.exists(candidate):
+        candidate = os.path.join(directory, f"{base}_{counter}{ext}")
+        counter += 1
+    return candidate
+
+
+def _last_group_number(move_dir: str) -> int:
+    """Returns the highest N among existing group_N entries in move_dir, or 0."""
+    if not os.path.isdir(move_dir):
+        return 0
+    matches = (re.fullmatch(r"group_([0-9]+)", name) for name in os.listdir(move_dir))
+    return max((int(match[1]) for match in matches if match), default=0)
+
+
+def _move_similar_groups(groups, move_dir, log):
+    """Moves each group of similar images into its own subfolder of move_dir.
+
+    Args:
+        groups: A dictionary mapping group roots to lists of image paths.
+        move_dir: The destination directory; subfolders group_1, group_2, ... are
+            created inside it, numbered after any left by earlier runs.
+        log: A function to log messages.
+    """
+    try:
+        group_number = _last_group_number(move_dir)
+    except OSError as e:
+        log(f"Could not read {move_dir}: {e}")
+        return
+    group_count = 0
+    moved_count = 0
+    for group_paths in groups.values():
+        if len(group_paths) < 2:
+            continue
+        group_number += 1
+        group_dir = os.path.join(move_dir, f"group_{group_number}")
+        try:
+            os.makedirs(group_dir, exist_ok=True)
+        except OSError as e:
+            log(f"Could not create {group_dir}: {e}")
+            continue
+        group_count += 1
+        for path in sorted(group_paths):
+            destination = _unique_destination(group_dir, os.path.basename(path))
+            try:
+                shutil.move(path, destination)
+                moved_count += 1
+                log(f"Moved: {path} -> {destination}")
+            except OSError as e:
+                log(f"Could not move {path}: {e}")
+    log(f"\nMoved {moved_count} images into {group_count} folders under {move_dir}")
 
 
 def hex_to_binary(hex_string: str) -> str:
@@ -163,6 +242,15 @@ def _get_argument_parser():
             "Paths may be absolute or relative to the target directory."
         ),
     )
+    parser.add_argument(
+        "--move-to",
+        metavar="DIR",
+        help=(
+            "Move each group of similar images into its own subfolder "
+            "(group_1, group_2, ...) under DIR. Files are only moved when "
+            "this option is given."
+        ),
+    )
     return parser
 
 
@@ -173,8 +261,8 @@ def _validate_and_prepare_args(args):
         args: The parsed arguments from argparse.
 
     Returns:
-        A tuple of (target_directory, extensions, exclude_paths, output_path).
-        Returns None if validation fails.
+        A tuple of (target_directory, extensions, exclude_paths, output_path,
+        move_dir). Returns None if validation fails.
     """
     if not os.path.isdir(args.directory):
         print(f"Error: Directory not found at '{args.directory}'")
@@ -225,7 +313,23 @@ def _validate_and_prepare_args(args):
                 print(f"Error creating output directory '{output_dir}': {e}")
                 return None
 
-    return target_directory, extensions, exclude_paths, output_path
+    move_dir = None
+    if args.move_to:
+        move_dir = os.path.abspath(args.move_to)
+        if os.path.exists(move_dir) and not os.path.isdir(move_dir):
+            print("Error: --move-to refers to a file; please provide a directory.")
+            return None
+        # Excluding such a directory would silently skip every subfolder.
+        if _is_within(os.path.realpath(target_directory), os.path.realpath(move_dir)):
+            print(
+                "Error: --move-to must not be the scanned directory or one of its "
+                "parents; use a subfolder or a separate directory."
+            )
+            return None
+        # Keep already-moved images out of the scan on later runs.
+        exclude_paths.append(move_dir)
+
+    return target_directory, extensions, exclude_paths, output_path, move_dir
 
 
 def _calculate_hashes(image_paths, hash_size, highfreq_factor, log):
@@ -298,8 +402,8 @@ def _group_images_by_similarity(hashes, threshold, log):
     return groups, binary_hashes
 
 
-def _generate_and_save_report(report_data):
-    """Generates and saves the similarity report.
+def _generate_report(report_data):
+    """Logs the similarity report.
 
     Args:
         report_data: A ReportData object containing report information.
@@ -320,7 +424,9 @@ def _generate_and_save_report(report_data):
                 distance = hamming_distance(root_hash_binary, path_hash_binary)
                 hash_length = len(root_hash_binary)
                 similarity = 100 - (distance / hash_length * 100)
-                report_data.log(f"- {similarity:.2f}% similar: {path}")
+                report_data.log(
+                    f"- {similarity:.2f}% similar: {path} ({format_size(path)})"
+                )
 
     if not similar_groups_found:
         report_data.log("No similar images found with the current threshold.")
@@ -336,7 +442,7 @@ def _generate_and_save_report(report_data):
         report_data.log("\n--- Unique Images ---")
         if unique_images:
             for path in sorted(unique_images):
-                report_data.log(f"- {path}")
+                report_data.log(f"- {path} ({format_size(path)})")
         else:
             report_data.log("No unique images found.")
 
@@ -345,6 +451,13 @@ def _generate_and_save_report(report_data):
     report_data.log(f"Similar groups found: {group_count}")
     report_data.log(f"Unique images: {len(unique_images)}")
 
+
+def _save_report(report_data):
+    """Writes all lines logged so far to the output file, if one was requested.
+
+    Args:
+        report_data: A ReportData object containing report information.
+    """
     if report_data.output_path:
         try:
             with open(report_data.output_path, "w", encoding="utf-8") as f:
@@ -363,7 +476,7 @@ def main():
     if not validated_args:
         return
 
-    target_directory, extensions, exclude_paths, output_path = validated_args
+    target_directory, extensions, exclude_paths, output_path, move_dir = validated_args
 
     report_lines = []
 
@@ -400,7 +513,14 @@ def main():
         report_lines=report_lines,
         log=log,
     )
-    _generate_and_save_report(report_data)
+    _generate_report(report_data)
+
+    # Save last so the report includes the moves, even if moving is interrupted.
+    try:
+        if move_dir:
+            _move_similar_groups(groups, move_dir, log)
+    finally:
+        _save_report(report_data)
 
 
 if __name__ == "__main__":

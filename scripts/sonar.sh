@@ -22,8 +22,12 @@ for v in SONAR_HOST_URL SONAR_TOKEN; do
 done
 export SONAR_TOKEN SONAR_HOST_URL
 
-EXTRA=""
-# 暂无测试，不上报覆盖率
+# 运行测试并生成 coverage.xml（需要 pip install coverage）
+PY=python3
+[ -x venv/bin/python ] && PY=venv/bin/python
+"$PY" -m coverage run -m unittest
+"$PY" -m coverage xml
+EXTRA="-Dsonar.python.coverage.reportPaths=coverage.xml"
 
 # shellcheck disable=SC2086
 npx --yes @sonar/scan@5 -Dsonar.projectVersion="$(git rev-parse --short HEAD)" $EXTRA

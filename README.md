@@ -87,6 +87,12 @@ Additional configuration flags allow you to control how the perceptual hash is g
 -   `--output`: Optional path to save the similarity report to a file while also printing to the console. Parent directories are
     created automatically when needed, and the path must refer to a file (not a directory).
 -   `--exclude`: One or more directories to skip when searching for images. Paths can be absolute or relative to the target directory.
+-   `--move-to`: Move each group of similar images into its own subfolder (`group_1`, `group_2`, ...) under the given directory,
+    which is created if needed and skipped when scanning. **Every** image in a group is moved, including the root image; name
+    collisions are resolved by adding a numeric suffix. If the directory already contains `group_N` folders from an earlier run,
+    numbering continues after the highest one, so folder numbers may differ from the group numbers in the report. It cannot be the scanned directory or one of its parents. Files are only
+    moved when this option is given, and the moves are recorded in the `--output` report.
+-   Each image in the report is listed with its file size, which helps when deciding which copy to keep.
 -   The report always concludes with a summary showing how many images were processed, how many similar groups were found, and how many images were unique.
 
 Example with custom hash parameters:
@@ -101,6 +107,12 @@ To also list images that did not meet the similarity threshold, include `--show-
 python image_similarity_checker.py /path/to/your/images --show-unique
 ```
 
+To move each group of similar images into its own folder for review:
+
+```bash
+python image_similarity_checker.py /path/to/your/images --move-to /path/to/similar_images
+```
+
 ## Example Output
 
 ```
@@ -112,13 +124,13 @@ Comparing images...
 --- Similarity Report ---
 
 Group 1 (Root: ./my_images/cats/fluffy_cat.jpg):
-- 100.00% similar: ./my_images/cats/fluffy_cat.jpg
-- 98.44% similar: ./my_images/archive/cat_pic_2022.jpg
-- 96.88% similar: ./my_images/cats/fluffy_cat_small.png
+- 100.00% similar: ./my_images/cats/fluffy_cat.jpg (2.41 MB)
+- 98.44% similar: ./my_images/archive/cat_pic_2022.jpg (2.38 MB)
+- 96.88% similar: ./my_images/cats/fluffy_cat_small.png (312.50 KB)
 
 Group 2 (Root: ./my_images/landscapes/mountain_view.png):
-- 100.00% similar: ./my_images/landscapes/mountain_view.png
-- 99.22% similar: ./my_images/vacation/IMG_4032.jpeg
+- 100.00% similar: ./my_images/landscapes/mountain_view.png (4.07 MB)
+- 99.22% similar: ./my_images/vacation/IMG_4032.jpeg (3.92 MB)
 
 No other similar images found with the current threshold.
 ```

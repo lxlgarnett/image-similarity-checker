@@ -19,6 +19,9 @@ jobs:
         python -m pip install --upgrade pip
         pip install -r requirements.txt
         pip install pylint
+    - name: Run tests
+      run: |
+        python -m unittest -v
     - name: Analysing the code with pylint
       run: |
         pylint $(git ls-files '*.py') --fail-under=8.0
