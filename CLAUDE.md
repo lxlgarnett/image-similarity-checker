@@ -17,12 +17,16 @@ python image_similarity_checker.py /path/to/images [--threshold 5] [--show-uniqu
 pip install pylint
 pylint $(git ls-files '*.py') --fail-under=8.0
 
-# SonarQube scan. Commit first: the project version is the HEAD short SHA.
+# Tests (stdlib unittest)
+python -m unittest
+python -m unittest tests.test_image_similarity_checker.MoveTest.test_rejects_invalid_destinations
+
+# SonarQube scan: runs the tests for coverage, then uploads (needs `pip install coverage`). Commit first: the project version is the HEAD short SHA.
 # Needs SONAR_HOST_URL and SONAR_TOKEN (env, ./.env.sonar or ~/.config/sonarqube/env).
 scripts/sonar.sh
 ```
 
-There is no test suite, so `scripts/sonar.sh` uploads no coverage (its `EXTRA` variable is the placeholder for it). Verify changes by running the CLI against a scratch directory of images.
+The tests mostly drive `main()` through `run_cli` on generated images. CI does not run them.
 
 ## Architecture
 
