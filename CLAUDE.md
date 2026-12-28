@@ -13,7 +13,7 @@ pip install -r requirements.txt
 # Run
 python image_similarity_checker.py /path/to/images [--threshold 5] [--show-unique] [--output report.txt]
 
-# Lint: the only CI check (Python 3.11-3.14, must score >= 8.0). pylint is not in requirements.txt.
+# Lint: must score >= 8.0. pylint is not in requirements.txt.
 pip install pylint
 pylint $(git ls-files '*.py') --fail-under=8.0
 
@@ -26,7 +26,7 @@ python -m unittest tests.test_image_similarity_checker.MoveTest.test_rejects_inv
 scripts/sonar.sh
 ```
 
-The tests mostly drive `main()` through `run_cli` on generated images. CI does not run them.
+The tests mostly drive `main()` through `run_cli` on generated images. CI (`.github/workflows/pylint.yml`) runs the tests, then pylint, on Python 3.11-3.14.
 
 ## Architecture
 
