@@ -7,7 +7,7 @@ ReportData = namedtuple(
     "ReportData",
     [
         "groups",
-        "binary_hashes",
+        "int_hashes",
         "hash_bits",
         "all_images_count",
         "show_unique",

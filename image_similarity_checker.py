@@ -3,7 +3,6 @@ Finds and groups similar images in a directory based on perceptual hash.
 """
 import argparse
 from collections import defaultdict
-from itertools import combinations
 import os
 import re
 import shutil
@@ -203,22 +202,9 @@ def _move_similar_groups(groups, move_dir, log):
     log(f"\nMoved {moved_count} images into {group_count} folders under {move_dir}")
 
 
-def hex_to_binary(hex_string: str) -> str:
-    """Converts a hex string to a binary string."""
-    return bin(int(hex_string, 16))[2:].zfill(len(hex_string) * 4)
-
-
-def hamming_distance(s1: str, s2: str) -> int:
-    """Calculates the Hamming distance between two strings.
-
-    Args:
-        s1: The first string.
-        s2: The second string.
-
-    Returns:
-        The number of positions at which the characters are different.
-    """
-    return sum(c1 != c2 for c1, c2 in zip(s1, s2))
+def hamming_distance(hash1: int, hash2: int) -> int:
+    """Returns the number of bits that differ between two integer hashes."""
+    return (hash1 ^ hash2).bit_count()
 
 
 def _get_argument_parser():
@@ -409,11 +395,16 @@ def _calculate_hashes(image_paths, hash_size, highfreq_factor, log):
     return hashes, flat_colors
 
 
-def _same_flat_color(color1, color2) -> bool:
-    """Returns True if both images are flat and have nearly the same colors."""
-    if color1 is None or color2 is None:
-        return False
-    return int(np.abs(color1 - color2).max()) <= FLAT_COLOR_TOLERANCE
+def _similar_flat_pairs(flat_colors):
+    """Yields each pair of paths of flat images that have nearly the same colors."""
+    if not flat_colors:
+        return
+    paths = list(flat_colors)
+    colors = np.stack(list(flat_colors.values()))
+    for i, path in enumerate(paths):
+        differences = np.abs(colors[i + 1 :] - colors[i]).max(axis=(1, 2, 3))
+        for offset in np.flatnonzero(differences <= FLAT_COLOR_TOLERANCE):
+            yield path, paths[i + 1 + offset]
 
 
 def _group_images_by_similarity(hashes, flat_colors, threshold, log):
@@ -430,11 +421,11 @@ def _group_images_by_similarity(hashes, flat_colors, threshold, log):
     Returns:
         A tuple containing:
         - A dictionary grouping similar image paths.
-        - A dictionary mapping image paths to their binary hashes.
+        - A dictionary mapping image paths to their integer hashes.
     """
     log("Comparing images...")
     parent = {path: path for path in hashes}
-    binary_hashes = {path: hex_to_binary(h) for path, h in hashes.items()}
+    int_hashes = {path: int(h, 16) for path, h in hashes.items()}
 
     def find_set(path):
         if parent[path] == path:
@@ -448,21 +439,22 @@ def _group_images_by_similarity(hashes, flat_colors, threshold, log):
         if root1 != root2:
             parent[root2] = root1
 
-    for path1, path2 in combinations(hashes.keys(), 2):
-        if path1 in flat_colors or path2 in flat_colors:
-            similar = _same_flat_color(flat_colors.get(path1), flat_colors.get(path2))
-        else:
-            distance = hamming_distance(binary_hashes[path1], binary_hashes[path2])
-            similar = distance <= threshold
-        if similar:
-            unite_sets(path1, path2)
+    # This loop is quadratic, so it inlines hamming_distance to avoid the calls.
+    detailed = [item for item in int_hashes.items() if item[0] not in flat_colors]
+    for i, (path1, hash1) in enumerate(detailed):
+        for path2, hash2 in detailed[i + 1 :]:
+            if (hash1 ^ hash2).bit_count() <= threshold:
+                unite_sets(path1, path2)
+
+    for path1, path2 in _similar_flat_pairs(flat_colors):
+        unite_sets(path1, path2)
 
     groups = defaultdict(list)
     for path in hashes:
         root = find_set(path)
         groups[root].append(path)
 
-    return groups, binary_hashes
+    return groups, int_hashes
 
 
 def _generate_report(report_data):
@@ -478,13 +470,13 @@ def _generate_report(report_data):
         if len(group_paths) > 1:
             similar_groups_found = True
             group_count += 1
-            root_hash_binary = report_data.binary_hashes[root]
+            root_hash = report_data.int_hashes[root]
 
             report_data.log(f"\nGroup {group_count} (Root: {root}):")
 
             for path in sorted(group_paths):
-                path_hash_binary = report_data.binary_hashes[path]
-                distance = hamming_distance(root_hash_binary, path_hash_binary)
+                path_hash = report_data.int_hashes[path]
+                distance = hamming_distance(root_hash, path_hash)
                 similarity = 100 - (distance / report_data.hash_bits * 100)
                 report_data.log(
                     f"- {similarity:.2f}% similar: {path} ({format_size(path)})"
@@ -562,13 +554,13 @@ def main():
         image_paths, args.hash_size, args.highfreq_factor, log
     )
 
-    groups, binary_hashes = _group_images_by_similarity(
+    groups, int_hashes = _group_images_by_similarity(
         hashes, flat_colors, args.threshold, log
     )
 
     report_data = ReportData(
         groups=groups,
-        binary_hashes=binary_hashes,
+        int_hashes=int_hashes,
         hash_bits=args.hash_size**2,
         all_images_count=len(hashes),
         show_unique=args.show_unique,

@@ -195,6 +195,33 @@ class HashAccuracyTest(unittest.TestCase):
         self.assertIn("88.89% similar", output)
 
 
+class GroupingTest(unittest.TestCase):
+    """Tests for comparing and grouping hashes."""
+
+    def group(self, hashes, threshold):
+        """Groups the hashes and returns the members of each group."""
+        groups, _ = checker._group_images_by_similarity(  # pylint: disable=protected-access
+            hashes, {}, threshold, lambda line: None
+        )
+        return dict(groups)
+
+    def test_hamming_distance(self):
+        """The distance counts differing bits, also beyond 64 bits."""
+        self.assertEqual(checker.hamming_distance(0b1010, 0b0110), 2)
+        self.assertEqual(checker.hamming_distance(0, 2**144 - 1), 144)
+
+    def test_threshold_is_inclusive(self):
+        """Hashes are similar up to and including the threshold."""
+        hashes = {"a": "00", "b": "07"}
+        self.assertEqual(self.group(hashes, 3), {"a": ["a", "b"]})
+        self.assertEqual(self.group(hashes, 2), {"a": ["a"], "b": ["b"]})
+
+    def test_grouping_is_transitive(self):
+        """Images linked through a third one share a group with one root."""
+        hashes = {"a": "00", "b": "0f", "c": "03", "d": "ff"}
+        self.assertEqual(self.group(hashes, 2), {"b": ["a", "b", "c"], "d": ["d"]})
+
+
 class MoveTest(CheckerTestCase):
     """Tests for --move-to."""
 
