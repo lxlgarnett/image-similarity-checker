@@ -4,6 +4,7 @@ Tests for scanning, reporting and moving similar images.
 import contextlib
 import io
 import os
+import random
 import tempfile
 import threading
 import unittest
@@ -339,10 +340,51 @@ class GroupingTest(unittest.TestCase):
         self.assertEqual(self.group(hashes, 3), {"a": ["a", "b"]})
         self.assertEqual(self.group(hashes, 2), {"a": ["a"], "b": ["b"]})
 
-    def test_grouping_is_transitive(self):
-        """Images linked through a third one share a group with one root."""
+    def test_root_is_the_image_with_most_similar_images(self):
+        """The middle image becomes the root although it is found last."""
         hashes = {"a": "00", "b": "0f", "c": "03", "d": "ff"}
-        self.assertEqual(self.group(hashes, 2), {"b": ["a", "b", "c"], "d": ["d"]})
+        self.assertEqual(self.group(hashes, 2), {"c": ["a", "b", "c"], "d": ["d"]})
+
+    def test_chains_are_split(self):
+        """A chain of similar images does not connect its different ends."""
+        hashes = {"a": "00", "b": "03", "c": "0f", "d": "3f", "e": "ff"}
+        self.assertEqual(
+            self.group(hashes, 2), {"b": ["a", "b", "c"], "d": ["d", "e"]}
+        )
+
+    def test_equal_hashes_stay_together(self):
+        """Equal hashes are never separated and count for choosing the root."""
+        hashes = {"a": "00", "b": "03", "c": "0f", "b2": "03", "c2": "0f", "d": "3f"}
+        groups = self.group(hashes, 2)
+        self.assertEqual(groups, {"b": ["a", "b", "c", "b2", "c2"], "d": ["d"]})
+
+    def test_every_member_is_similar_to_its_root(self):
+        """Random hashes are grouped completely and within the threshold."""
+        generator = random.Random(1)
+        for threshold in (0, 2, 4):
+            hashes = {str(i): f"{generator.getrandbits(12):03x}" for i in range(200)}
+            groups = self.group(hashes, threshold)
+            self.assertCountEqual(
+                [path for paths in groups.values() for path in paths], hashes
+            )
+            for root, paths in groups.items():
+                self.assertIn(root, paths)
+                for path in paths:
+                    distance = checker.hamming_distance(
+                        int(hashes[root], 16), int(hashes[path], 16)
+                    )
+                    self.assertLessEqual(distance, threshold)
+
+    def test_color_chains_are_split(self):
+        """Flat images are also compared with the root of their group only."""
+        colors = {
+            name: np.full((8, 8, 3), value, dtype=np.int16)
+            for name, value in {"a": 0, "b": 8, "c": 16, "d": 24}.items()
+        }
+        groups, _ = checker._group_images_by_similarity(  # pylint: disable=protected-access
+            dict.fromkeys(colors, "00"), colors, 5, lambda line: None
+        )
+        self.assertEqual(groups, {"b": ["a", "b", "c"], "d": ["d"]})
 
 
 class MoveTest(CheckerTestCase):

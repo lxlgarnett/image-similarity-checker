@@ -17,7 +17,7 @@ A Python script to find and group similar images within a directory using a perc
 - **Exact Copy Detection:** Marks files whose content is identical (same SHA-256), as opposed to images that merely look the same. Only files of equal size are read for this, and each set of copies is decoded just once.
 - **Similarity Detection:** Compares all images against each other using Hamming distance to find images that are visually similar.
 - **Configurable Threshold:** Allows you to set the sensitivity of the similarity detection with a `--threshold` flag.
-- **Smart Grouping:** All images that are similar to each other (e.g., A is similar to B, and B is similar to C) are collected into a single group.
+- **Strict Grouping:** Every image in a group is within the threshold of the group's root image, so a chain of gradually changing images is not merged into one group. The image with the most similar images becomes the root. An image that is similar to members of a group but not to its root is listed in another group or as unique.
 - **Clear Reporting:** Provides a clean report of the discovered groups, including the similarity percentage of each image relative to a root image in its group.
 
 ## Requirements
