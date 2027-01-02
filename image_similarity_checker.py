@@ -3,17 +3,22 @@ Finds and groups similar images in a directory based on perceptual hash.
 """
 import argparse
 from collections import defaultdict
-from itertools import combinations
+import hashlib
 import os
 import re
 import shutil
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 import scipy.fftpack
 
 from models.data_classes import ReportData
 from models.constants import DEFAULT_IMAGE_EXTENSIONS
+
+# A grayscale thumbnail whose values span at most this range has no usable pHash.
+FLAT_GRAY_RANGE = 2
+# Flat images are similar if no channel of their color thumbnails differs by more.
+FLAT_COLOR_TOLERANCE = 8
 
 
 def _is_within(path: str, parent: str) -> bool:
@@ -52,6 +57,38 @@ def find_images(directory: str, extensions=None, exclude_paths=None):
         for file in files:
             if any(file.lower().endswith(ext) for ext in image_extensions):
                 yield os.path.join(root, file)
+
+
+def _normalize_image(image: Image.Image) -> Image.Image:
+    """Returns the image as a viewer shows it: upright and without transparency."""
+    try:
+        # False positive: in_place has existed since Pillow 9.4.
+        ImageOps.exif_transpose(image, in_place=True)  # NOSONAR(S930)
+    except Exception:  # pylint: disable=broad-exception-caught
+        pass  # Malformed EXIF data must not prevent hashing the pixels.
+
+    if not image.has_transparency_data:
+        return image
+    image = image.convert("RGBA")
+    if image.getchannel("A").getextrema()[0] == 255:
+        return image
+    on_white = Image.alpha_composite(Image.new("RGBA", image.size, "white"), image)
+    if not _is_flat(on_white.convert("L")):
+        return on_white
+    # White artwork is invisible on white, so use black instead.
+    return Image.alpha_composite(Image.new("RGBA", image.size, "black"), image)
+
+
+def _is_flat(gray: Image.Image) -> bool:
+    """Returns True if a grayscale image has practically uniform brightness."""
+    low, high = gray.getextrema()
+    return high - low <= FLAT_GRAY_RANGE
+
+
+def _color_thumbnail(image: Image.Image) -> np.ndarray:
+    """Returns a tiny RGB version of the image for comparing flat images."""
+    thumbnail = image.convert("RGB").resize((8, 8), Image.Resampling.BOX)
+    return np.asarray(thumbnail, dtype=np.int16)
 
 
 def phash_hex(image: Image.Image, hash_size: int = 8, highfreq_factor: int = 4) -> str:
@@ -167,22 +204,9 @@ def _move_similar_groups(groups, move_dir, log):
     log(f"\nMoved {moved_count} images into {group_count} folders under {move_dir}")
 
 
-def hex_to_binary(hex_string: str) -> str:
-    """Converts a hex string to a binary string."""
-    return bin(int(hex_string, 16))[2:].zfill(len(hex_string) * 4)
-
-
-def hamming_distance(s1: str, s2: str) -> int:
-    """Calculates the Hamming distance between two strings.
-
-    Args:
-        s1: The first string.
-        s2: The second string.
-
-    Returns:
-        The number of positions at which the characters are different.
-    """
-    return sum(c1 != c2 for c1, c2 in zip(s1, s2))
+def hamming_distance(hash1: int, hash2: int) -> int:
+    """Returns the number of bits that differ between two integer hashes."""
+    return (hash1 ^ hash2).bit_count()
 
 
 def _get_argument_parser():
@@ -332,49 +356,122 @@ def _validate_and_prepare_args(args):
     return target_directory, extensions, exclude_paths, output_path, move_dir
 
 
-def _calculate_hashes(image_paths, hash_size, highfreq_factor, log):
+def _find_exact_copies(image_paths):
+    """Finds files with identical content.
+
+    Only files that share their size with another file are read.
+
+    Args:
+        image_paths: A list of paths to image files.
+
+    Returns:
+        A dictionary mapping each redundant copy to the first path with the same
+        content. Files that cannot be read are left out.
+    """
+    paths_by_size = defaultdict(list)
+    for path in image_paths:
+        try:
+            paths_by_size[os.path.getsize(path)].append(path)
+        except OSError:
+            pass  # Hashing the image reports the error.
+
+    copies = {}
+    for paths in paths_by_size.values():
+        if len(paths) < 2:
+            continue
+        first_by_digest = {}
+        for path in paths:
+            try:
+                with open(path, "rb") as f:
+                    digest = hashlib.file_digest(f, "sha256").digest()
+            except OSError:
+                continue
+            first = first_by_digest.setdefault(digest, path)
+            if first != path:
+                copies[path] = first
+    return copies
+
+
+def _calculate_hashes(image_paths, exact_copies, hash_size, highfreq_factor, log):
     """Calculates the perceptual hashes for a list of images.
 
     Args:
         image_paths: A list of paths to image files.
+        exact_copies: A dictionary mapping redundant copies to the path whose
+            result they reuse, which must come earlier in image_paths.
         hash_size: The size of the hash to generate.
         highfreq_factor: The factor for high-frequency components.
         log: A function to log messages.
 
     Returns:
-        A dictionary mapping image paths to their perceptual hashes.
+        A tuple containing:
+        - A dictionary mapping image paths to their perceptual hashes.
+        - A dictionary mapping the paths of flat images, whose pHash is
+          meaningless, to their color thumbnails.
     """
     log(f"Found {len(image_paths)} images. Calculating hashes...")
     hashes = {}
+    flat_colors = {}
+    thumbnail_size = (hash_size * highfreq_factor,) * 2
     for path in image_paths:
+        original = exact_copies.get(path)
+        if original in hashes:
+            hashes[path] = hashes[original]
+            if original in flat_colors:
+                flat_colors[path] = flat_colors[original]
+            continue
         try:
             with Image.open(path) as image:
+                image = _normalize_image(image)
+                # phash_hex needs this thumbnail anyway and keeps it unchanged.
+                gray = image.convert("L").resize(
+                    thumbnail_size, Image.Resampling.LANCZOS
+                )
+                if _is_flat(gray):
+                    flat_colors[path] = _color_thumbnail(image)
+                    # A fixed hash keeps rounding noise out of the similarity.
+                    gray = Image.new("L", thumbnail_size)
                 hashes[path] = phash_hex(
-                    image,
+                    gray,
                     hash_size=hash_size,
                     highfreq_factor=highfreq_factor,
                 )
-        except (IOError, ValueError) as e:
+        except (OSError, ValueError, Image.DecompressionBombError) as e:
             log(f"Could not process {path}: {e}")
-    return hashes
+    return hashes, flat_colors
 
 
-def _group_images_by_similarity(hashes, threshold, log):
+def _similar_flat_pairs(flat_colors):
+    """Yields each pair of paths of flat images that have nearly the same colors."""
+    if not flat_colors:
+        return
+    paths = list(flat_colors)
+    colors = np.stack(list(flat_colors.values()))
+    for i, path in enumerate(paths):
+        differences = np.abs(colors[i + 1 :] - colors[i]).max(axis=(1, 2, 3))
+        for offset in np.flatnonzero(differences <= FLAT_COLOR_TOLERANCE):
+            yield path, paths[i + 1 + offset]
+
+
+def _group_images_by_similarity(hashes, flat_colors, threshold, log):
     """Groups images based on hash similarity using a Union-Find data structure.
 
     Args:
         hashes: A dictionary mapping image paths to their hex hashes.
+        flat_colors: A dictionary mapping the paths of flat images to their color
+            thumbnails. Flat images are compared by color instead of by hash and
+            never match other images.
         threshold: The Hamming distance threshold for similarity.
         log: A function to log messages.
 
     Returns:
         A tuple containing:
         - A dictionary grouping similar image paths.
-        - A dictionary mapping image paths to their binary hashes.
+        - A dictionary mapping image paths to their integer hashes.
     """
     log("Comparing images...")
     parent = {path: path for path in hashes}
-    binary_hashes = {path: hex_to_binary(h) for path, h in hashes.items()}
+    int_hashes = {path: int(h, 16) for path, h in hashes.items()}
 
     def find_set(path):
         if parent[path] == path:
@@ -388,18 +485,22 @@ def _group_images_by_similarity(hashes, threshold, log):
         if root1 != root2:
             parent[root2] = root1
 
-    for path1, path2 in combinations(hashes.keys(), 2):
-        hash1 = binary_hashes[path1]
-        hash2 = binary_hashes[path2]
-        if hamming_distance(hash1, hash2) <= threshold:
-            unite_sets(path1, path2)
+    # This loop is quadratic, so it inlines hamming_distance to avoid the calls.
+    detailed = [item for item in int_hashes.items() if item[0] not in flat_colors]
+    for i, (path1, hash1) in enumerate(detailed):
+        for path2, hash2 in detailed[i + 1 :]:
+            if (hash1 ^ hash2).bit_count() <= threshold:
+                unite_sets(path1, path2)
+
+    for path1, path2 in _similar_flat_pairs(flat_colors):
+        unite_sets(path1, path2)
 
     groups = defaultdict(list)
     for path in hashes:
         root = find_set(path)
         groups[root].append(path)
 
-    return groups, binary_hashes
+    return groups, int_hashes
 
 
 def _generate_report(report_data):
@@ -415,18 +516,18 @@ def _generate_report(report_data):
         if len(group_paths) > 1:
             similar_groups_found = True
             group_count += 1
-            root_hash_binary = report_data.binary_hashes[root]
+            root_hash = report_data.int_hashes[root]
 
             report_data.log(f"\nGroup {group_count} (Root: {root}):")
 
             for path in sorted(group_paths):
-                path_hash_binary = report_data.binary_hashes[path]
-                distance = hamming_distance(root_hash_binary, path_hash_binary)
-                hash_length = len(root_hash_binary)
-                similarity = 100 - (distance / hash_length * 100)
-                report_data.log(
-                    f"- {similarity:.2f}% similar: {path} ({format_size(path)})"
-                )
+                path_hash = report_data.int_hashes[path]
+                distance = hamming_distance(root_hash, path_hash)
+                similarity = 100 - (distance / report_data.hash_bits * 100)
+                line = f"- {similarity:.2f}% similar: {path} ({format_size(path)})"
+                if path in report_data.exact_copies:
+                    line += f" [exact copy of {report_data.exact_copies[path]}]"
+                report_data.log(line)
 
     if not similar_groups_found:
         report_data.log("No similar images found with the current threshold.")
@@ -449,6 +550,7 @@ def _generate_report(report_data):
     report_data.log("\n--- Summary ---")
     report_data.log(f"Total images processed: {report_data.all_images_count}")
     report_data.log(f"Similar groups found: {group_count}")
+    report_data.log(f"Exact copies: {len(report_data.exact_copies)}")
     report_data.log(f"Unique images: {len(unique_images)}")
 
 
@@ -496,17 +598,22 @@ def main():
         log("No images found.")
         return
 
-    hashes = _calculate_hashes(
-        image_paths, args.hash_size, args.highfreq_factor, log
+    exact_copies = _find_exact_copies(image_paths)
+    hashes, flat_colors = _calculate_hashes(
+        image_paths, exact_copies, args.hash_size, args.highfreq_factor, log
     )
 
-    groups, binary_hashes = _group_images_by_similarity(
-        hashes, args.threshold, log
+    groups, int_hashes = _group_images_by_similarity(
+        hashes, flat_colors, args.threshold, log
     )
 
     report_data = ReportData(
         groups=groups,
-        binary_hashes=binary_hashes,
+        int_hashes=int_hashes,
+        hash_bits=args.hash_size**2,
+        exact_copies={
+            path: original for path, original in exact_copies.items() if path in hashes
+        },
         all_images_count=len(hashes),
         show_unique=args.show_unique,
         output_path=output_path,

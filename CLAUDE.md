@@ -34,15 +34,17 @@ A single-command CLI. All logic is in `image_similarity_checker.py`; `models/` h
 
 1. `_validate_and_prepare_args` prints an error and returns `None` on invalid input (`main` then just returns, so the exit code is still 0). Otherwise it returns a positional tuple that `main` unpacks.
 2. `find_images` walks the tree, pruning excluded directories.
-3. `_calculate_hashes` computes a DCT-based pHash per image as a hex string. Unreadable images are logged and skipped, so "Total images processed" counts hashed images, not found ones.
-4. `_group_images_by_similarity` compares every pair (O(n²)) on binary-string hashes and merges matches with union-find.
-5. `_generate_report` logs the report.
-6. `_move_similar_groups` runs only with `--move-to`, and must stay after the report, which reads file sizes from the original paths.
-7. `_save_report` writes everything logged so far to `--output`. It runs last (in a `finally`) so the file includes the moves.
+3. `_find_exact_copies` maps redundant copies to the first file with the same SHA-256, reading only files that share their size with another.
+4. `_calculate_hashes` computes a DCT-based pHash per image as a hex string, after `_normalize_image` applied EXIF orientation and flattened transparency. Exact copies reuse the result of the first file. Unreadable images are logged and skipped, so "Total images processed" counts hashed images, not found ones.
+5. `_group_images_by_similarity` compares every pair (O(n²)) on integer hashes and merges matches with union-find.
+6. `_generate_report` logs the report.
+7. `_move_similar_groups` runs only with `--move-to`, and must stay after the report, which reads file sizes from the original paths.
+8. `_save_report` writes everything logged so far to `--output`. It runs last (in a `finally`) so the file includes the moves.
 
 Things that are easy to miss:
 
 - Grouping is transitive, but the reported similarity is relative to the group's root. A group member can therefore be further from the root than `--threshold`.
+- Flat images (no brightness detail) have a meaningless pHash. They get a placeholder hash and an entry in `flat_colors`, are compared by color, and never match other images.
 - `groups` includes singletons (the unique images); anything consuming it must filter on `len(paths) > 1`.
 - Output goes through the `log` closure in `main`, which prints and also appends to `report_lines`. Use `log` rather than `print` for anything that belongs in the saved report.
 - `--exclude` paths resolve relative to the target directory, while `--output` and `--move-to` resolve relative to the current directory. The `--move-to` directory is automatically added to the exclusions, so it is rejected if it is the target directory or one of its parents.
