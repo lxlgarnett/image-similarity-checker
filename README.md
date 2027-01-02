@@ -11,23 +11,24 @@ A Python script to find and group similar images within a directory using a perc
 
 ## Features
 
-- **Recursive Search:** Scans a directory and all its subdirectories for images (`.jpg`, `.jpeg`, `.png`, `.bmp`, `.gif`, `.webp`, `.tiff`, `.tif`).
+- **Recursive Search:** Scans a directory and all its subdirectories for images (`.jpg`, `.jpeg`, `.png`, `.bmp`, `.gif`, `.webp`, `.tiff`, `.tif`, `.heic`, `.heif`, `.avif`).
 - **Perceptual Hashing:** Generates a robust "fingerprint" for each image that represents its visual content.
 - **Viewer-like Comparison:** Applies EXIF orientation and flattens transparency before hashing. Images without any brightness detail (e.g., solid colors) are compared by color and only match each other.
 - **Exact Copy Detection:** Marks files whose content is identical (same SHA-256), as opposed to images that merely look the same. Only files of equal size are read for this, and each set of copies is decoded just once.
 - **Similarity Detection:** Compares all images against each other using Hamming distance to find images that are visually similar.
 - **Configurable Threshold:** Allows you to set the sensitivity of the similarity detection with a `--threshold` flag.
-- **Smart Grouping:** All images that are similar to each other (e.g., A is similar to B, and B is similar to C) are collected into a single group.
+- **Strict Grouping:** Every image in a group is within the threshold of the group's root image, so a chain of gradually changing images is not merged into one group. The image with the most similar images becomes the root. An image that is similar to members of a group but not to its root is listed in another group or as unique.
 - **Clear Reporting:** Provides a clean report of the discovered groups, including the similarity percentage of each image relative to a root image in its group.
 
 ## Requirements
 
 - Python 3.11+
-- Dependencies listed in `requirements.txt` (`Pillow>=13.0.0`, `numpy`, `scipy`)
+- Dependencies listed in `requirements.txt` (`Pillow>=13.0.0`, `pillow-heif>=1.9.0`, `numpy`, `scipy`)
 
 > **Security note:** Pillow 13.0.0 fixes several vulnerabilities that can be triggered by crafted image files
 > (e.g. CVE-2026-96639, CVE-2026-112398, CVE-2026-112403). Because this tool opens every image in the scanned
 > directory, keep Pillow at 13.0.0 or later, especially when scanning images from untrusted sources.
+> The same applies to `pillow-heif`, which decodes HEIC and HEIF files.
 > Pillow 13 requires Python 3.11+, which is why older Python versions are no longer supported.
 >
 > If you installed an earlier version of this project, upgrade with:
@@ -84,7 +85,7 @@ Additional configuration flags allow you to control how the perceptual hash is g
 
 -   `--hash-size`: Size of the perceptual hash. Larger values capture more detail but are more sensitive to visual changes. Must be at least 2. (Default: `8`)
 -   `--highfreq-factor`: Factor used to scale the image before applying the DCT. Higher values include more high-frequency components. Must be at least 1. (Default: `4`)
--   `--extensions`: Space-separated list of file extensions to include (e.g., `.jpg .png`). Defaults to common image formats (`.jpg`, `.jpeg`, `.png`, `.bmp`, `.gif`, `.webp`, `.tiff`, `.tif`).
+-   `--extensions`: Space-separated list of file extensions to include (e.g., `.jpg .png`). Defaults to common image formats (`.jpg`, `.jpeg`, `.png`, `.bmp`, `.gif`, `.webp`, `.tiff`, `.tif`, `.heic`, `.heif`, `.avif`).
 -   `--show-unique`: Include a section listing images that did not meet the similarity threshold.
 -   `--output`: Optional path to save the similarity report to a file while also printing to the console. Parent directories are
     created automatically when needed, and the path must refer to a file (not a directory).

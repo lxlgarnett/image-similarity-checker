@@ -35,15 +35,15 @@ A single-command CLI. All logic is in `image_similarity_checker.py`; `models/` h
 1. `_validate_and_prepare_args` prints an error and returns `None` on invalid input (`main` then just returns, so the exit code is still 0). Otherwise it returns a positional tuple that `main` unpacks.
 2. `find_images` walks the tree, pruning excluded directories.
 3. `_find_exact_copies` maps redundant copies to the first file with the same SHA-256, reading only files that share their size with another.
-4. `_calculate_hashes` computes a DCT-based pHash per image as a hex string, after `_normalize_image` applied EXIF orientation and flattened transparency. Exact copies reuse the result of the first file. Unreadable images are logged and skipped, so "Total images processed" counts hashed images, not found ones.
-5. `_group_images_by_similarity` compares every pair (O(n²)) on integer hashes and merges matches with union-find.
+4. `_calculate_hashes` computes a DCT-based pHash per image as a hex string in a thread pool, after `_normalize_image` applied EXIF orientation and flattened transparency. Exact copies reuse the result of the first file. Unreadable images are logged and skipped, so "Total images processed" counts hashed images, not found ones.
+5. `_group_images_by_similarity` compares every pair (O(n²)) of distinct integer hashes, then assigns images to roots greedily, starting with the image that has the most similar images.
 6. `_generate_report` logs the report.
 7. `_move_similar_groups` runs only with `--move-to`, and must stay after the report, which reads file sizes from the original paths.
 8. `_save_report` writes everything logged so far to `--output`. It runs last (in a `finally`) so the file includes the moves.
 
 Things that are easy to miss:
 
-- Grouping is transitive, but the reported similarity is relative to the group's root. A group member can therefore be further from the root than `--threshold`.
+- Every group member is within `--threshold` of the group's root, but two members can be further apart. A "unique" image can still be similar to a non-root member of a group.
 - Flat images (no brightness detail) have a meaningless pHash. They get a placeholder hash and an entry in `flat_colors`, are compared by color, and never match other images.
 - `groups` includes singletons (the unique images); anything consuming it must filter on `len(paths) > 1`.
 - Output goes through the `log` closure in `main`, which prints and also appends to `report_lines`. Use `log` rather than `print` for anything that belongs in the saved report.
@@ -52,5 +52,6 @@ Things that are easy to miss:
 ## Constraints
 
 - Keep `Pillow>=13.0.0`: it fixes vulnerabilities triggered by crafted image files, and this tool opens every image it scans. This is also why Python 3.11 is the minimum version.
+- `pillow-heif` decodes HEIC/HEIF and also parses untrusted files, so keep it current too; versions before 1.3.0 have a known out-of-bounds read. AVIF is decoded by Pillow itself.
 - `README.md` documents each CLI option; update it when flags or report output change.
 - The GitHub repo has no `kind/*` or `priority/*` labels, only the GitHub defaults plus `refactor`.

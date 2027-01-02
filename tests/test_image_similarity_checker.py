@@ -4,7 +4,9 @@ Tests for scanning, reporting and moving similar images.
 import contextlib
 import io
 import os
+import random
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -135,7 +137,8 @@ class ExactCopyTest(CheckerTestCase):
             with open(os.path.join(self.images, name), "wb") as f:
                 f.write(b"not an image")
         output = run_cli(self.images)
-        self.assertEqual(output.count("Could not process"), 2)
+        for name in ("broken_1.png", "broken_2.png"):
+            self.assertRegex(output, rf"Could not process .*{name}: .*{name}")
         self.assertIn("Exact copies: 1\n", output)
 
     def test_unreadable_files_are_left_out(self):
@@ -148,6 +151,104 @@ class ExactCopyTest(CheckerTestCase):
                         paths
                     )
                 self.assertEqual(copies, {})
+
+
+class ParallelHashTest(unittest.TestCase):
+    """Tests for hashing images in parallel."""
+
+    def setUp(self):
+        temp_dir = tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
+        self.addCleanup(temp_dir.cleanup)
+        self.base = os.path.realpath(temp_dir.name)
+
+    def test_results_and_errors_keep_the_scan_order(self):
+        """Images that finish early do not overtake slower ones."""
+        paths = [os.path.join(self.base, f"{i}.png") for i in range(6)]
+        for seed, path in enumerate(paths):
+            make_image(path, seed)
+        finished = {path: threading.Event() for path in paths}
+        original = checker._hash_image  # pylint: disable=protected-access
+
+        def hash_in_reverse(path, *args):
+            following = paths.index(path) + 1
+            if following < len(paths):
+                finished[paths[following]].wait(5)
+            result = OSError("broken") if path in paths[1:3] else original(path, *args)
+            finished[path].set()
+            return result
+
+        lines = []
+        with (
+            mock.patch.object(checker, "_hash_image", hash_in_reverse),
+            mock.patch("os.cpu_count", return_value=6),
+        ):
+            hashes, _ = checker._calculate_hashes(  # pylint: disable=protected-access
+                paths, {}, 8, 4, lines.append
+            )
+        self.assertEqual(list(hashes), [paths[0], *paths[3:]])
+        self.assertEqual(
+            lines[1:], [f"Could not process {path}: broken" for path in paths[1:3]]
+        )
+        for path, value in hashes.items():
+            self.assertEqual(value, original(path, 8, 4)[0])
+
+    def test_large_jpeg_is_decoded_at_reduced_size(self):
+        """The reduced decoding of a JPEG keeps its hash."""
+        source = os.path.join(self.base, "image.png")
+        make_image(source, 1)
+        jpeg = os.path.join(self.base, "image.jpg")
+        with Image.open(source) as image:
+            image.resize((2400, 1600)).save(jpeg, quality=95)
+        sizes = []
+        normalize = checker._normalize_image  # pylint: disable=protected-access
+
+        def record_size(image):
+            sizes.append(image.size)
+            return normalize(image)
+
+        with mock.patch.object(checker, "_normalize_image", record_size):
+            reduced = checker._hash_image(jpeg, 8, 4)  # pylint: disable=protected-access
+        self.assertEqual(sizes, [(600, 400)])
+        with Image.open(jpeg) as image:
+            self.assertEqual(reduced, (checker.phash_hex(image), None))
+
+
+class ModernFormatTest(unittest.TestCase):
+    """Tests for HEIC, HEIF and AVIF files."""
+
+    def setUp(self):
+        temp_dir = tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
+        self.addCleanup(temp_dir.cleanup)
+        self.images = os.path.realpath(temp_dir.name)
+        self.original = os.path.join(self.images, "image.png")
+        make_image(self.original, 1)
+
+    def test_formats_are_scanned_and_match_the_original(self):
+        """Converted photos are found by default and grouped with the original."""
+        with Image.open(self.original) as image:
+            for extension in ("heic", "heif", "avif"):
+                image.save(os.path.join(self.images, f"image.{extension}"), quality=90)
+        output = run_cli(self.images)
+        self.assertIn("Total images processed: 4", output)
+        self.assertRegex(output, r"(?s)Group 1 .*\.avif.*\.heic.*\.heif.*\.png")
+        self.assertIn("Unique images: 0", output)
+
+    def test_damaged_files_are_skipped(self):
+        """Decoder errors are logged and do not stop the scan."""
+        with Image.open(self.original) as image:
+            for extension in ("heic", "avif"):
+                path = os.path.join(self.images, f"broken.{extension}")
+                image.save(path)
+                with open(path, "rb") as f:
+                    header, marker, pixels = f.read().partition(b"mdat")
+                # Cut the HEIC file short; keep the AVIF size but break its data.
+                pixels = b"" if extension == "heic" else b"\xff" * len(pixels)
+                with open(path, "wb") as f:
+                    f.write(header + marker + pixels)
+        output = run_cli(self.images)
+        self.assertRegex(output, r"Could not process .*broken\.heic")
+        self.assertRegex(output, r"Could not process .*broken\.avif: Failed to decode")
+        self.assertIn("Total images processed: 1", output)
 
 
 class HashAccuracyTest(unittest.TestCase):
@@ -277,10 +378,51 @@ class GroupingTest(unittest.TestCase):
         self.assertEqual(self.group(hashes, 3), {"a": ["a", "b"]})
         self.assertEqual(self.group(hashes, 2), {"a": ["a"], "b": ["b"]})
 
-    def test_grouping_is_transitive(self):
-        """Images linked through a third one share a group with one root."""
+    def test_root_is_the_image_with_most_similar_images(self):
+        """The middle image becomes the root although it is found last."""
         hashes = {"a": "00", "b": "0f", "c": "03", "d": "ff"}
-        self.assertEqual(self.group(hashes, 2), {"b": ["a", "b", "c"], "d": ["d"]})
+        self.assertEqual(self.group(hashes, 2), {"c": ["a", "b", "c"], "d": ["d"]})
+
+    def test_chains_are_split(self):
+        """A chain of similar images does not connect its different ends."""
+        hashes = {"a": "00", "b": "03", "c": "0f", "d": "3f", "e": "ff"}
+        self.assertEqual(
+            self.group(hashes, 2), {"b": ["a", "b", "c"], "d": ["d", "e"]}
+        )
+
+    def test_equal_hashes_stay_together(self):
+        """Equal hashes are never separated and count for choosing the root."""
+        hashes = {"a": "00", "b": "03", "c": "0f", "b2": "03", "c2": "0f", "d": "3f"}
+        groups = self.group(hashes, 2)
+        self.assertEqual(groups, {"b": ["a", "b", "c", "b2", "c2"], "d": ["d"]})
+
+    def test_every_member_is_similar_to_its_root(self):
+        """Random hashes are grouped completely and within the threshold."""
+        generator = random.Random(1)
+        for threshold in (0, 2, 4):
+            hashes = {str(i): f"{generator.getrandbits(12):03x}" for i in range(200)}
+            groups = self.group(hashes, threshold)
+            self.assertCountEqual(
+                [path for paths in groups.values() for path in paths], hashes
+            )
+            for root, paths in groups.items():
+                self.assertIn(root, paths)
+                for path in paths:
+                    distance = checker.hamming_distance(
+                        int(hashes[root], 16), int(hashes[path], 16)
+                    )
+                    self.assertLessEqual(distance, threshold)
+
+    def test_color_chains_are_split(self):
+        """Flat images are also compared with the root of their group only."""
+        colors = {
+            name: np.full((8, 8, 3), value, dtype=np.int16)
+            for name, value in {"a": 0, "b": 8, "c": 16, "d": 24}.items()
+        }
+        groups, _ = checker._group_images_by_similarity(  # pylint: disable=protected-access
+            dict.fromkeys(colors, "00"), colors, 5, lambda line: None
+        )
+        self.assertEqual(groups, {"b": ["a", "b", "c"], "d": ["d"]})
 
 
 class MoveTest(CheckerTestCase):

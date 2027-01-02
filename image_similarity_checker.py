@@ -3,6 +3,7 @@ Finds and groups similar images in a directory based on perceptual hash.
 """
 import argparse
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 import re
@@ -10,15 +11,23 @@ import shutil
 
 import numpy as np
 from PIL import Image, ImageOps
+from pillow_heif import register_heif_opener
 import scipy.fftpack
 
 from models.data_classes import ReportData
 from models.constants import DEFAULT_IMAGE_EXTENSIONS
 
+register_heif_opener()  # Lets Pillow open HEIC and HEIF files.
+
 # A grayscale thumbnail whose values span at most this range has no usable pHash.
 FLAT_GRAY_RANGE = 2
 # Flat images are similar if no channel of their color thumbnails differs by more.
 FLAT_COLOR_TOLERANCE = 8
+# Pillow releases the GIL while decoding, so threads are enough. The limit bounds
+# the memory used by images that are decoded at the same time.
+MAX_HASH_WORKERS = 8
+# JPEGs are decoded at no less than this multiple of the thumbnail size.
+DRAFT_FACTOR = 8
 
 
 def _is_within(path: str, parent: str) -> bool:
@@ -392,69 +401,140 @@ def _find_exact_copies(image_paths):
     return copies
 
 
+def _hash_image(path, hash_size, highfreq_factor):
+    """Calculates the perceptual hash of one image file.
+
+    Args:
+        path: The path to the image file.
+        hash_size: The size of the hash to generate.
+        highfreq_factor: The factor for high-frequency components.
+
+    Returns:
+        A tuple of the hash and, for a flat image whose pHash is meaningless, its
+        color thumbnail (otherwise None). If the image cannot be processed, the
+        exception is returned instead, so that the caller can log it in order.
+    """
+    size = hash_size * highfreq_factor
+    try:
+        with Image.open(path) as image:
+            # Lets the JPEG decoder skip detail that the thumbnail drops anyway.
+            image.draft(None, (size * DRAFT_FACTOR, size * DRAFT_FACTOR))
+            image = _normalize_image(image)
+            # phash_hex needs this thumbnail anyway and keeps it unchanged.
+            gray = image.convert("L").resize((size, size), Image.Resampling.LANCZOS)
+            flat_color = None
+            if _is_flat(gray):
+                flat_color = _color_thumbnail(image)
+                # A fixed hash keeps rounding noise out of the similarity.
+                gray = Image.new("L", (size, size))
+            return phash_hex(gray, hash_size, highfreq_factor), flat_color
+    except (
+        OSError,
+        ValueError,
+        RuntimeError,  # Raised by the AVIF decoder for damaged files.
+        Image.DecompressionBombError,
+    ) as e:
+        return e
+
+
 def _calculate_hashes(image_paths, exact_copies, hash_size, highfreq_factor, log):
-    """Calculates the perceptual hashes for a list of images.
+    """Calculates the perceptual hashes for a list of images in parallel.
 
     Args:
         image_paths: A list of paths to image files.
         exact_copies: A dictionary mapping redundant copies to the path whose
-            result they reuse, which must come earlier in image_paths.
+            result they reuse.
         hash_size: The size of the hash to generate.
         highfreq_factor: The factor for high-frequency components.
         log: A function to log messages.
 
     Returns:
         A tuple containing:
-        - A dictionary mapping image paths to their perceptual hashes.
+        - A dictionary mapping image paths to their perceptual hashes, in the
+          order of image_paths.
         - A dictionary mapping the paths of flat images, whose pHash is
           meaningless, to their color thumbnails.
     """
     log(f"Found {len(image_paths)} images. Calculating hashes...")
+
+    def hash_image(path):
+        return _hash_image(path, hash_size, highfreq_factor)
+
+    originals = [path for path in image_paths if path not in exact_copies]
+    workers = min(MAX_HASH_WORKERS, os.cpu_count() or 1)
+    with ThreadPoolExecutor(workers) as executor:
+        results = dict(zip(originals, executor.map(hash_image, originals)))
+
     hashes = {}
     flat_colors = {}
-    thumbnail_size = (hash_size * highfreq_factor,) * 2
     for path in image_paths:
-        original = exact_copies.get(path)
-        if original in hashes:
-            hashes[path] = hashes[original]
-            if original in flat_colors:
-                flat_colors[path] = flat_colors[original]
+        result = results[exact_copies.get(path, path)]
+        if isinstance(result, Exception) and path in exact_copies:
+            result = hash_image(path)  # Get the error for this path.
+        if isinstance(result, Exception):
+            log(f"Could not process {path}: {result}")
             continue
-        try:
-            with Image.open(path) as image:
-                image = _normalize_image(image)
-                # phash_hex needs this thumbnail anyway and keeps it unchanged.
-                gray = image.convert("L").resize(
-                    thumbnail_size, Image.Resampling.LANCZOS
-                )
-                if _is_flat(gray):
-                    flat_colors[path] = _color_thumbnail(image)
-                    # A fixed hash keeps rounding noise out of the similarity.
-                    gray = Image.new("L", thumbnail_size)
-                hashes[path] = phash_hex(
-                    gray,
-                    hash_size=hash_size,
-                    highfreq_factor=highfreq_factor,
-                )
-        except (OSError, ValueError, Image.DecompressionBombError) as e:
-            log(f"Could not process {path}: {e}")
+        hashes[path], flat_color = result
+        if flat_color is not None:
+            flat_colors[path] = flat_color
     return hashes, flat_colors
 
 
-def _similar_flat_pairs(flat_colors):
-    """Yields each pair of paths of flat images that have nearly the same colors."""
-    if not flat_colors:
+def _similar_hash_pairs(hashes, threshold):
+    """Yields the index pairs of integer hashes within the Hamming threshold."""
+    # This loop is quadratic, so it inlines hamming_distance to avoid the calls.
+    for i, hash1 in enumerate(hashes):
+        for j in range(i + 1, len(hashes)):
+            if (hash1 ^ hashes[j]).bit_count() <= threshold:
+                yield i, j
+
+
+def _similar_color_pairs(thumbnails):
+    """Yields the index pairs of color thumbnails that have nearly the same colors."""
+    if not thumbnails:
         return
-    paths = list(flat_colors)
-    colors = np.stack(list(flat_colors.values()))
-    for i, path in enumerate(paths):
-        differences = np.abs(colors[i + 1 :] - colors[i]).max(axis=(1, 2, 3))
+    colors = np.stack(thumbnails)
+    for i, color in enumerate(colors):
+        differences = np.abs(colors[i + 1 :] - color).max(axis=(1, 2, 3))
         for offset in np.flatnonzero(differences <= FLAT_COLOR_TOLERANCE):
-            yield path, paths[i + 1 + offset]
+            yield i, i + 1 + int(offset)
+
+
+def _choose_roots(clusters, similar_pairs):
+    """Assigns every image to a root image that it is directly similar to.
+
+    Args:
+        clusters: A list of path lists; the images in a list are equivalent.
+        similar_pairs: An iterable of index pairs of similar clusters.
+
+    Returns:
+        A dictionary mapping each path to the path of its root.
+    """
+    neighbors = [[i] for i in range(len(clusters))]
+    for i, j in similar_pairs:
+        neighbors[i].append(j)
+        neighbors[j].append(i)
+
+    # Starting with the best connected images keeps similar images together as far
+    # as possible. The sort is stable, so the scan order breaks ties.
+    image_counts = [sum(len(clusters[j]) for j in row) for row in neighbors]
+    roots = {}
+    assigned = [False] * len(clusters)
+    for i in sorted(range(len(clusters)), key=lambda i: -image_counts[i]):
+        if assigned[i]:
+            continue
+        for j in neighbors[i]:
+            if not assigned[j]:
+                assigned[j] = True
+                roots.update(dict.fromkeys(clusters[j], clusters[i][0]))
+    return roots
 
 
 def _group_images_by_similarity(hashes, flat_colors, threshold, log):
-    """Groups images based on hash similarity using a Union-Find data structure.
+    """Groups images so that each one is similar to the root of its group.
+
+    Similarity is not transitive: if A and C are both similar to B but not to each
+    other, they share a group only if B is its root.
 
     Args:
         hashes: A dictionary mapping image paths to their hex hashes.
@@ -466,39 +546,33 @@ def _group_images_by_similarity(hashes, flat_colors, threshold, log):
 
     Returns:
         A tuple containing:
-        - A dictionary grouping similar image paths.
+        - A dictionary mapping root paths to the image paths in their group.
         - A dictionary mapping image paths to their integer hashes.
     """
     log("Comparing images...")
-    parent = {path: path for path in hashes}
     int_hashes = {path: int(h, 16) for path, h in hashes.items()}
 
-    def find_set(path):
-        if parent[path] == path:
-            return path
-        parent[path] = find_set(parent[path])
-        return parent[path]
+    # Images with the same hash or color always stay together and are compared once.
+    paths_by_hash = defaultdict(list)
+    paths_by_color = defaultdict(list)
+    for path, int_hash in int_hashes.items():
+        if path in flat_colors:
+            paths_by_color[flat_colors[path].tobytes()].append(path)
+        else:
+            paths_by_hash[int_hash].append(path)
 
-    def unite_sets(path1, path2):
-        root1 = find_set(path1)
-        root2 = find_set(path2)
-        if root1 != root2:
-            parent[root2] = root1
-
-    # This loop is quadratic, so it inlines hamming_distance to avoid the calls.
-    detailed = [item for item in int_hashes.items() if item[0] not in flat_colors]
-    for i, (path1, hash1) in enumerate(detailed):
-        for path2, hash2 in detailed[i + 1 :]:
-            if (hash1 ^ hash2).bit_count() <= threshold:
-                unite_sets(path1, path2)
-
-    for path1, path2 in _similar_flat_pairs(flat_colors):
-        unite_sets(path1, path2)
+    colors = [flat_colors[paths[0]] for paths in paths_by_color.values()]
+    roots = {
+        **_choose_roots(
+            list(paths_by_hash.values()),
+            _similar_hash_pairs(list(paths_by_hash), threshold),
+        ),
+        **_choose_roots(list(paths_by_color.values()), _similar_color_pairs(colors)),
+    }
 
     groups = defaultdict(list)
     for path in hashes:
-        root = find_set(path)
-        groups[root].append(path)
+        groups[roots[path]].append(path)
 
     return groups, int_hashes
 

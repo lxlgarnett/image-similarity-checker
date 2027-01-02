@@ -11,4 +11,7 @@ DEFAULT_IMAGE_EXTENSIONS = [
     ".webp",
     ".tiff",
     ".tif",
+    ".heic",
+    ".heif",
+    ".avif",
 ]
