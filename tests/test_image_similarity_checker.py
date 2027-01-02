@@ -213,6 +213,44 @@ class ParallelHashTest(unittest.TestCase):
             self.assertEqual(reduced, (checker.phash_hex(image), None))
 
 
+class ModernFormatTest(unittest.TestCase):
+    """Tests for HEIC, HEIF and AVIF files."""
+
+    def setUp(self):
+        temp_dir = tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
+        self.addCleanup(temp_dir.cleanup)
+        self.images = os.path.realpath(temp_dir.name)
+        self.original = os.path.join(self.images, "image.png")
+        make_image(self.original, 1)
+
+    def test_formats_are_scanned_and_match_the_original(self):
+        """Converted photos are found by default and grouped with the original."""
+        with Image.open(self.original) as image:
+            for extension in ("heic", "heif", "avif"):
+                image.save(os.path.join(self.images, f"image.{extension}"), quality=90)
+        output = run_cli(self.images)
+        self.assertIn("Total images processed: 4", output)
+        self.assertRegex(output, r"(?s)Group 1 .*\.avif.*\.heic.*\.heif.*\.png")
+        self.assertIn("Unique images: 0", output)
+
+    def test_damaged_files_are_skipped(self):
+        """Decoder errors are logged and do not stop the scan."""
+        with Image.open(self.original) as image:
+            for extension in ("heic", "avif"):
+                path = os.path.join(self.images, f"broken.{extension}")
+                image.save(path)
+                with open(path, "rb") as f:
+                    header, marker, pixels = f.read().partition(b"mdat")
+                # Cut the HEIC file short; keep the AVIF size but break its data.
+                pixels = b"" if extension == "heic" else b"\xff" * len(pixels)
+                with open(path, "wb") as f:
+                    f.write(header + marker + pixels)
+        output = run_cli(self.images)
+        self.assertRegex(output, r"Could not process .*broken\.heic")
+        self.assertRegex(output, r"Could not process .*broken\.avif: Failed to decode")
+        self.assertIn("Total images processed: 1", output)
+
+
 class HashAccuracyTest(unittest.TestCase):
     """Tests for images that a plain pHash would match or miss wrongly."""
 

@@ -52,5 +52,6 @@ Things that are easy to miss:
 ## Constraints
 
 - Keep `Pillow>=13.0.0`: it fixes vulnerabilities triggered by crafted image files, and this tool opens every image it scans. This is also why Python 3.11 is the minimum version.
+- `pillow-heif` decodes HEIC/HEIF and also parses untrusted files, so keep it current too; versions before 1.3.0 have a known out-of-bounds read. AVIF is decoded by Pillow itself.
 - `README.md` documents each CLI option; update it when flags or report output change.
 - The GitHub repo has no `kind/*` or `priority/*` labels, only the GitHub defaults plus `refactor`.

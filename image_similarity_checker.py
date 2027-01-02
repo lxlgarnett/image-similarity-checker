@@ -11,10 +11,13 @@ import shutil
 
 import numpy as np
 from PIL import Image, ImageOps
+from pillow_heif import register_heif_opener
 import scipy.fftpack
 
 from models.data_classes import ReportData
 from models.constants import DEFAULT_IMAGE_EXTENSIONS
+
+register_heif_opener()  # Lets Pillow open HEIC and HEIF files.
 
 # A grayscale thumbnail whose values span at most this range has no usable pHash.
 FLAT_GRAY_RANGE = 2
@@ -425,7 +428,12 @@ def _hash_image(path, hash_size, highfreq_factor):
                 # A fixed hash keeps rounding noise out of the similarity.
                 gray = Image.new("L", (size, size))
             return phash_hex(gray, hash_size, highfreq_factor), flat_color
-    except (OSError, ValueError, Image.DecompressionBombError) as e:
+    except (
+        OSError,
+        ValueError,
+        RuntimeError,  # Raised by the AVIF decoder for damaged files.
+        Image.DecompressionBombError,
+    ) as e:
         return e
 
 
