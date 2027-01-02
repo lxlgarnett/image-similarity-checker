@@ -3,6 +3,7 @@ Finds and groups similar images in a directory based on perceptual hash.
 """
 import argparse
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 import re
@@ -19,6 +20,11 @@ from models.constants import DEFAULT_IMAGE_EXTENSIONS
 FLAT_GRAY_RANGE = 2
 # Flat images are similar if no channel of their color thumbnails differs by more.
 FLAT_COLOR_TOLERANCE = 8
+# Pillow releases the GIL while decoding, so threads are enough. The limit bounds
+# the memory used by images that are decoded at the same time.
+MAX_HASH_WORKERS = 8
+# JPEGs are decoded at no less than this multiple of the thumbnail size.
+DRAFT_FACTOR = 8
 
 
 def _is_within(path: str, parent: str) -> bool:
@@ -392,52 +398,77 @@ def _find_exact_copies(image_paths):
     return copies
 
 
+def _hash_image(path, hash_size, highfreq_factor):
+    """Calculates the perceptual hash of one image file.
+
+    Args:
+        path: The path to the image file.
+        hash_size: The size of the hash to generate.
+        highfreq_factor: The factor for high-frequency components.
+
+    Returns:
+        A tuple of the hash and, for a flat image whose pHash is meaningless, its
+        color thumbnail (otherwise None). If the image cannot be processed, the
+        exception is returned instead, so that the caller can log it in order.
+    """
+    size = hash_size * highfreq_factor
+    try:
+        with Image.open(path) as image:
+            # Lets the JPEG decoder skip detail that the thumbnail drops anyway.
+            image.draft(None, (size * DRAFT_FACTOR, size * DRAFT_FACTOR))
+            image = _normalize_image(image)
+            # phash_hex needs this thumbnail anyway and keeps it unchanged.
+            gray = image.convert("L").resize((size, size), Image.Resampling.LANCZOS)
+            flat_color = None
+            if _is_flat(gray):
+                flat_color = _color_thumbnail(image)
+                # A fixed hash keeps rounding noise out of the similarity.
+                gray = Image.new("L", (size, size))
+            return phash_hex(gray, hash_size, highfreq_factor), flat_color
+    except (OSError, ValueError, Image.DecompressionBombError) as e:
+        return e
+
+
 def _calculate_hashes(image_paths, exact_copies, hash_size, highfreq_factor, log):
-    """Calculates the perceptual hashes for a list of images.
+    """Calculates the perceptual hashes for a list of images in parallel.
 
     Args:
         image_paths: A list of paths to image files.
         exact_copies: A dictionary mapping redundant copies to the path whose
-            result they reuse, which must come earlier in image_paths.
+            result they reuse.
         hash_size: The size of the hash to generate.
         highfreq_factor: The factor for high-frequency components.
         log: A function to log messages.
 
     Returns:
         A tuple containing:
-        - A dictionary mapping image paths to their perceptual hashes.
+        - A dictionary mapping image paths to their perceptual hashes, in the
+          order of image_paths.
         - A dictionary mapping the paths of flat images, whose pHash is
           meaningless, to their color thumbnails.
     """
     log(f"Found {len(image_paths)} images. Calculating hashes...")
+
+    def hash_image(path):
+        return _hash_image(path, hash_size, highfreq_factor)
+
+    originals = [path for path in image_paths if path not in exact_copies]
+    workers = min(MAX_HASH_WORKERS, os.cpu_count() or 1)
+    with ThreadPoolExecutor(workers) as executor:
+        results = dict(zip(originals, executor.map(hash_image, originals)))
+
     hashes = {}
     flat_colors = {}
-    thumbnail_size = (hash_size * highfreq_factor,) * 2
     for path in image_paths:
-        original = exact_copies.get(path)
-        if original in hashes:
-            hashes[path] = hashes[original]
-            if original in flat_colors:
-                flat_colors[path] = flat_colors[original]
+        result = results[exact_copies.get(path, path)]
+        if isinstance(result, Exception) and path in exact_copies:
+            result = hash_image(path)  # Get the error for this path.
+        if isinstance(result, Exception):
+            log(f"Could not process {path}: {result}")
             continue
-        try:
-            with Image.open(path) as image:
-                image = _normalize_image(image)
-                # phash_hex needs this thumbnail anyway and keeps it unchanged.
-                gray = image.convert("L").resize(
-                    thumbnail_size, Image.Resampling.LANCZOS
-                )
-                if _is_flat(gray):
-                    flat_colors[path] = _color_thumbnail(image)
-                    # A fixed hash keeps rounding noise out of the similarity.
-                    gray = Image.new("L", thumbnail_size)
-                hashes[path] = phash_hex(
-                    gray,
-                    hash_size=hash_size,
-                    highfreq_factor=highfreq_factor,
-                )
-        except (OSError, ValueError, Image.DecompressionBombError) as e:
-            log(f"Could not process {path}: {e}")
+        hashes[path], flat_color = result
+        if flat_color is not None:
+            flat_colors[path] = flat_color
     return hashes, flat_colors
 
 

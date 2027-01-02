@@ -5,6 +5,7 @@ import contextlib
 import io
 import os
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -135,7 +136,8 @@ class ExactCopyTest(CheckerTestCase):
             with open(os.path.join(self.images, name), "wb") as f:
                 f.write(b"not an image")
         output = run_cli(self.images)
-        self.assertEqual(output.count("Could not process"), 2)
+        for name in ("broken_1.png", "broken_2.png"):
+            self.assertRegex(output, rf"Could not process .*{name}: .*{name}")
         self.assertIn("Exact copies: 1\n", output)
 
     def test_unreadable_files_are_left_out(self):
@@ -148,6 +150,66 @@ class ExactCopyTest(CheckerTestCase):
                         paths
                     )
                 self.assertEqual(copies, {})
+
+
+class ParallelHashTest(unittest.TestCase):
+    """Tests for hashing images in parallel."""
+
+    def setUp(self):
+        temp_dir = tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
+        self.addCleanup(temp_dir.cleanup)
+        self.base = os.path.realpath(temp_dir.name)
+
+    def test_results_and_errors_keep_the_scan_order(self):
+        """Images that finish early do not overtake slower ones."""
+        paths = [os.path.join(self.base, f"{i}.png") for i in range(6)]
+        for seed, path in enumerate(paths):
+            make_image(path, seed)
+        finished = {path: threading.Event() for path in paths}
+        original = checker._hash_image  # pylint: disable=protected-access
+
+        def hash_in_reverse(path, *args):
+            following = paths.index(path) + 1
+            if following < len(paths):
+                finished[paths[following]].wait(5)
+            result = OSError("broken") if path in paths[1:3] else original(path, *args)
+            finished[path].set()
+            return result
+
+        lines = []
+        with (
+            mock.patch.object(checker, "_hash_image", hash_in_reverse),
+            mock.patch("os.cpu_count", return_value=6),
+        ):
+            hashes, _ = checker._calculate_hashes(  # pylint: disable=protected-access
+                paths, {}, 8, 4, lines.append
+            )
+        self.assertEqual(list(hashes), [paths[0], *paths[3:]])
+        self.assertEqual(
+            lines[1:], [f"Could not process {path}: broken" for path in paths[1:3]]
+        )
+        for path, value in hashes.items():
+            self.assertEqual(value, original(path, 8, 4)[0])
+
+    def test_large_jpeg_is_decoded_at_reduced_size(self):
+        """The reduced decoding of a JPEG keeps its hash."""
+        source = os.path.join(self.base, "image.png")
+        make_image(source, 1)
+        jpeg = os.path.join(self.base, "image.jpg")
+        with Image.open(source) as image:
+            image.resize((2400, 1600)).save(jpeg, quality=95)
+        sizes = []
+        normalize = checker._normalize_image  # pylint: disable=protected-access
+
+        def record_size(image):
+            sizes.append(image.size)
+            return normalize(image)
+
+        with mock.patch.object(checker, "_normalize_image", record_size):
+            reduced = checker._hash_image(jpeg, 8, 4)  # pylint: disable=protected-access
+        self.assertEqual(sizes, [(600, 400)])
+        with Image.open(jpeg) as image:
+            self.assertEqual(reduced, (checker.phash_hex(image), None))
 
 
 class HashAccuracyTest(unittest.TestCase):
