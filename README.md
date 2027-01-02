@@ -13,6 +13,7 @@ A Python script to find and group similar images within a directory using a perc
 
 - **Recursive Search:** Scans a directory and all its subdirectories for images (`.jpg`, `.jpeg`, `.png`, `.bmp`, `.gif`, `.webp`, `.tiff`, `.tif`).
 - **Perceptual Hashing:** Generates a robust "fingerprint" for each image that represents its visual content.
+- **Viewer-like Comparison:** Applies EXIF orientation and flattens transparency before hashing. Images without any brightness detail (e.g., solid colors) are compared by color and only match each other.
 - **Similarity Detection:** Compares all images against each other using Hamming distance to find images that are visually similar.
 - **Configurable Threshold:** Allows you to set the sensitivity of the similarity detection with a `--threshold` flag.
 - **Smart Grouping:** All images that are similar to each other (e.g., A is similar to B, and B is similar to C) are collected into a single group.

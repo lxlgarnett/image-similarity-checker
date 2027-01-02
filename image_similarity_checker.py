@@ -9,11 +9,16 @@ import re
 import shutil
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 import scipy.fftpack
 
 from models.data_classes import ReportData
 from models.constants import DEFAULT_IMAGE_EXTENSIONS
+
+# A grayscale thumbnail whose values span at most this range has no usable pHash.
+FLAT_GRAY_RANGE = 2
+# Flat images are similar if no channel of their color thumbnails differs by more.
+FLAT_COLOR_TOLERANCE = 8
 
 
 def _is_within(path: str, parent: str) -> bool:
@@ -52,6 +57,37 @@ def find_images(directory: str, extensions=None, exclude_paths=None):
         for file in files:
             if any(file.lower().endswith(ext) for ext in image_extensions):
                 yield os.path.join(root, file)
+
+
+def _normalize_image(image: Image.Image) -> Image.Image:
+    """Returns the image as a viewer shows it: upright and without transparency."""
+    try:
+        ImageOps.exif_transpose(image, in_place=True)
+    except Exception:  # pylint: disable=broad-exception-caught
+        pass  # Malformed EXIF data must not prevent hashing the pixels.
+
+    if not image.has_transparency_data:
+        return image
+    image = image.convert("RGBA")
+    if image.getchannel("A").getextrema()[0] == 255:
+        return image
+    on_white = Image.alpha_composite(Image.new("RGBA", image.size, "white"), image)
+    if not _is_flat(on_white.convert("L")):
+        return on_white
+    # White artwork is invisible on white, so use black instead.
+    return Image.alpha_composite(Image.new("RGBA", image.size, "black"), image)
+
+
+def _is_flat(gray: Image.Image) -> bool:
+    """Returns True if a grayscale image has practically uniform brightness."""
+    low, high = gray.getextrema()
+    return high - low <= FLAT_GRAY_RANGE
+
+
+def _color_thumbnail(image: Image.Image) -> np.ndarray:
+    """Returns a tiny RGB version of the image for comparing flat images."""
+    thumbnail = image.convert("RGB").resize((8, 8), Image.Resampling.BOX)
+    return np.asarray(thumbnail, dtype=np.int16)
 
 
 def phash_hex(image: Image.Image, hash_size: int = 8, highfreq_factor: int = 4) -> str:
@@ -342,28 +378,52 @@ def _calculate_hashes(image_paths, hash_size, highfreq_factor, log):
         log: A function to log messages.
 
     Returns:
-        A dictionary mapping image paths to their perceptual hashes.
+        A tuple containing:
+        - A dictionary mapping image paths to their perceptual hashes.
+        - A dictionary mapping the paths of flat images, whose pHash is
+          meaningless, to their color thumbnails.
     """
     log(f"Found {len(image_paths)} images. Calculating hashes...")
     hashes = {}
+    flat_colors = {}
+    thumbnail_size = (hash_size * highfreq_factor,) * 2
     for path in image_paths:
         try:
             with Image.open(path) as image:
+                image = _normalize_image(image)
+                # phash_hex needs this thumbnail anyway and keeps it unchanged.
+                gray = image.convert("L").resize(
+                    thumbnail_size, Image.Resampling.LANCZOS
+                )
+                if _is_flat(gray):
+                    flat_colors[path] = _color_thumbnail(image)
+                    # A fixed hash keeps rounding noise out of the similarity.
+                    gray = Image.new("L", thumbnail_size)
                 hashes[path] = phash_hex(
-                    image,
+                    gray,
                     hash_size=hash_size,
                     highfreq_factor=highfreq_factor,
                 )
-        except (IOError, ValueError) as e:
+        except (OSError, ValueError, Image.DecompressionBombError) as e:
             log(f"Could not process {path}: {e}")
-    return hashes
+    return hashes, flat_colors
 
 
-def _group_images_by_similarity(hashes, threshold, log):
+def _same_flat_color(color1, color2) -> bool:
+    """Returns True if both images are flat and have nearly the same colors."""
+    if color1 is None or color2 is None:
+        return False
+    return int(np.abs(color1 - color2).max()) <= FLAT_COLOR_TOLERANCE
+
+
+def _group_images_by_similarity(hashes, flat_colors, threshold, log):
     """Groups images based on hash similarity using a Union-Find data structure.
 
     Args:
         hashes: A dictionary mapping image paths to their hex hashes.
+        flat_colors: A dictionary mapping the paths of flat images to their color
+            thumbnails. Flat images are compared by color instead of by hash and
+            never match other images.
         threshold: The Hamming distance threshold for similarity.
         log: A function to log messages.
 
@@ -389,9 +449,12 @@ def _group_images_by_similarity(hashes, threshold, log):
             parent[root2] = root1
 
     for path1, path2 in combinations(hashes.keys(), 2):
-        hash1 = binary_hashes[path1]
-        hash2 = binary_hashes[path2]
-        if hamming_distance(hash1, hash2) <= threshold:
+        if path1 in flat_colors or path2 in flat_colors:
+            similar = _same_flat_color(flat_colors.get(path1), flat_colors.get(path2))
+        else:
+            distance = hamming_distance(binary_hashes[path1], binary_hashes[path2])
+            similar = distance <= threshold
+        if similar:
             unite_sets(path1, path2)
 
     groups = defaultdict(list)
@@ -422,8 +485,7 @@ def _generate_report(report_data):
             for path in sorted(group_paths):
                 path_hash_binary = report_data.binary_hashes[path]
                 distance = hamming_distance(root_hash_binary, path_hash_binary)
-                hash_length = len(root_hash_binary)
-                similarity = 100 - (distance / hash_length * 100)
+                similarity = 100 - (distance / report_data.hash_bits * 100)
                 report_data.log(
                     f"- {similarity:.2f}% similar: {path} ({format_size(path)})"
                 )
@@ -496,17 +558,18 @@ def main():
         log("No images found.")
         return
 
-    hashes = _calculate_hashes(
+    hashes, flat_colors = _calculate_hashes(
         image_paths, args.hash_size, args.highfreq_factor, log
     )
 
     groups, binary_hashes = _group_images_by_similarity(
-        hashes, args.threshold, log
+        hashes, flat_colors, args.threshold, log
     )
 
     report_data = ReportData(
         groups=groups,
         binary_hashes=binary_hashes,
+        hash_bits=args.hash_size**2,
         all_images_count=len(hashes),
         show_unique=args.show_unique,
         output_path=output_path,

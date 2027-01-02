@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 import image_similarity_checker as checker
 
@@ -87,6 +87,112 @@ class ReportTest(CheckerTestCase):
         self.assertEqual(
             checker.format_size(os.path.join(self.base, "missing")), "unknown size"
         )
+
+
+class HashAccuracyTest(unittest.TestCase):
+    """Tests for images that a plain pHash would match or miss wrongly."""
+
+    def setUp(self):
+        temp_dir = tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
+        self.addCleanup(temp_dir.cleanup)
+        self.images = os.path.realpath(temp_dir.name)
+
+    def save(self, image, name, **options):
+        """Saves the image below the scanned directory."""
+        image.save(os.path.join(self.images, name), **options)
+
+    def assert_groups(self, count, *args):
+        """Scans the directory and checks the number of similar groups."""
+        output = run_cli(self.images, *args)
+        self.assertIn(f"Similar groups found: {count}\n", output)
+        return output
+
+    def save_icons(self, color):
+        """Saves two different shapes on a transparent background."""
+        for name, box in (("wide", (5, 40, 95, 60)), ("corner", (0, 0, 45, 45))):
+            icon = Image.new("RGBA", (100, 100), (*color, 0))
+            ImageDraw.Draw(icon).rectangle(box, fill=(*color, 255))
+            self.save(icon, f"{name}.png")
+
+    def test_oversized_image_is_skipped(self):
+        """An image above Pillow's size limit does not stop the scan."""
+        self.save(Image.new("RGB", (100, 100)), "huge.png")
+        self.save(Image.new("RGB", (10, 10)), "small.png")
+        with mock.patch("PIL.Image.MAX_IMAGE_PIXELS", 1000):
+            output = self.assert_groups(0)
+        self.assertRegex(output, r"Could not process .*huge\.png")
+        self.assertIn("Total images processed: 1", output)
+
+    def test_flat_images_are_grouped_by_color(self):
+        """Solid images match only solid images of nearly the same color."""
+        colors = {
+            "white": (255, 255, 255),
+            "nearly_white": (252, 252, 252),
+            "red": (255, 0, 0),
+            "blue": (0, 0, 255),
+        }
+        for name, color in colors.items():
+            self.save(Image.new("RGB", (50, 50), color), f"{name}.png")
+        output = self.assert_groups(1)
+        self.assertRegex(output, r"100\.00% similar: .*nearly_white\.png")
+        self.assertRegex(output, r"100\.00% similar: .*/white\.png")
+        self.assertIn("Unique images: 2", output)
+
+    def test_flat_image_never_matches_a_detailed_one(self):
+        """Even the largest threshold does not pair flat and detailed images."""
+        self.save(Image.new("RGB", (64, 64), "white"), "flat.png")
+        make_image(os.path.join(self.images, "detailed.png"), 1)
+        self.assert_groups(0, "--threshold", "64")
+
+    def test_transparent_icons_are_distinguished(self):
+        """Shapes that only exist in the alpha channel are compared."""
+        for color in ((0, 0, 0), (255, 255, 255)):
+            with self.subTest(color=color):
+                self.save_icons(color)
+                self.assert_groups(0)
+
+    def test_transparent_icon_matches_its_flattened_copy(self):
+        """A transparent image looks like the same image on white."""
+        self.save_icons((0, 0, 0))
+        with Image.open(os.path.join(self.images, "wide.png")) as icon:
+            flattened = Image.new("RGB", icon.size, "white")
+            flattened.paste(icon, mask=icon.getchannel("A"))
+        self.save(flattened, "flattened.png")
+        self.assert_groups(1)
+
+    def test_opaque_alpha_channel_does_not_change_the_hash(self):
+        """A fully opaque RGBA image matches its RGB version exactly."""
+        path = os.path.join(self.images, "rgb.png")
+        make_image(path, 1)
+        with Image.open(path) as image:
+            self.save(image.convert("RGBA"), "rgba.png")
+        self.assert_groups(1, "--threshold", "0")
+
+    def test_exif_orientation_is_applied(self):
+        """A photo matches a copy that is rotated only through EXIF."""
+        path = os.path.join(self.images, "upright.png")
+        make_image(path, 1)
+        exif = Image.Exif()
+        exif[0x0112] = 6  # Rotate 90 degrees clockwise to display.
+        with Image.open(path) as image:
+            stored = image.transpose(Image.Transpose.ROTATE_90)
+        self.save(stored, "stored.jpg", exif=exif, quality=95)
+        self.assert_groups(1)
+
+    def test_malformed_exif_is_ignored(self):
+        """An image with unreadable EXIF data is still hashed."""
+        make_image(os.path.join(self.images, "image.png"), 1)
+        with mock.patch("PIL.ImageOps.exif_transpose", side_effect=SyntaxError):
+            output = self.assert_groups(0)
+        self.assertIn("Total images processed: 1", output)
+
+    def test_similarity_uses_the_real_number_of_hash_bits(self):
+        """Padding bits of odd hash sizes do not inflate the similarity."""
+        for name in ("a.png", "b.png"):
+            make_image(os.path.join(self.images, name), 1)
+        with mock.patch.object(checker, "phash_hex", side_effect=["000", "001"]):
+            output = self.assert_groups(1, "--hash-size", "3")
+        self.assertIn("88.89% similar", output)
 
 
 class MoveTest(CheckerTestCase):
