@@ -62,7 +62,8 @@ def find_images(directory: str, extensions=None, exclude_paths=None):
 def _normalize_image(image: Image.Image) -> Image.Image:
     """Returns the image as a viewer shows it: upright and without transparency."""
     try:
-        ImageOps.exif_transpose(image, in_place=True)
+        # False positive: in_place has existed since Pillow 9.4.
+        ImageOps.exif_transpose(image, in_place=True)  # NOSONAR(S930)
     except Exception:  # pylint: disable=broad-exception-caught
         pass  # Malformed EXIF data must not prevent hashing the pixels.
 
