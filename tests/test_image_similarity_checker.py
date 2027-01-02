@@ -5,6 +5,7 @@ import contextlib
 import io
 import os
 import random
+import runpy
 import tempfile
 import threading
 import unittest
@@ -13,7 +14,7 @@ from unittest import mock
 import numpy as np
 from PIL import Image, ImageDraw
 
-import image_similarity_checker as checker
+from image_similarity_checker import cli as checker
 
 
 def make_image(path, seed):
@@ -26,7 +27,7 @@ def make_image(path, seed):
 def run_cli(*args):
     """Runs the CLI with the given arguments and returns its console output."""
     stdout = io.StringIO()
-    argv = ["image_similarity_checker.py", *args]
+    argv = ["image-similarity-checker", *args]
     with mock.patch("sys.argv", argv), contextlib.redirect_stdout(stdout):
         checker.main()
     return stdout.getvalue()
@@ -423,6 +424,22 @@ class GroupingTest(unittest.TestCase):
             dict.fromkeys(colors, "00"), colors, 5, lambda line: None
         )
         self.assertEqual(groups, {"b": ["a", "b", "c"], "d": ["d"]})
+
+
+class EntryPointTest(unittest.TestCase):
+    """Tests for the ways to start the tool."""
+
+    def test_running_the_package_starts_the_cli(self):
+        """`python -m image_similarity_checker` shows the help of the command."""
+        stdout = io.StringIO()
+        with (
+            mock.patch("sys.argv", ["__main__.py", "--help"]),
+            contextlib.redirect_stdout(stdout),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            runpy.run_module("image_similarity_checker", run_name="__main__")
+        self.assertEqual(raised.exception.code, 0)
+        self.assertIn("usage: image-similarity-checker ", stdout.getvalue())
 
 
 class MoveTest(CheckerTestCase):

@@ -14,8 +14,8 @@ from PIL import Image, ImageOps
 from pillow_heif import register_heif_opener
 import scipy.fftpack
 
-from models.data_classes import ReportData
-from models.constants import DEFAULT_IMAGE_EXTENSIONS
+from image_similarity_checker.data_classes import ReportData
+from image_similarity_checker.constants import DEFAULT_IMAGE_EXTENSIONS
 
 register_heif_opener()  # Lets Pillow open HEIC and HEIF files.
 
@@ -221,6 +221,7 @@ def hamming_distance(hash1: int, hash2: int) -> int:
 def _get_argument_parser():
     """Initializes and returns the argument parser for the script."""
     parser = argparse.ArgumentParser(
+        prog="image-similarity-checker",
         description="Finds and groups similar images in a directory based on perceptual hash."
     )
     parser.add_argument("directory", help="The directory to search for images.")
@@ -702,7 +703,3 @@ def main():
             _move_similar_groups(groups, move_dir, log)
     finally:
         _save_report(report_data)
-
-
-if __name__ == "__main__":
-    main()

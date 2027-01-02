@@ -1,5 +1,2 @@
 [run]
-source = .
-omit =
-    tests/*
-    venv/*
+source = image_similarity_checker

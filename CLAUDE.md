@@ -8,20 +8,19 @@ Dependencies live in `venv/`; the system `python3` does not have them.
 
 ```bash
 source venv/bin/activate
-pip install -r requirements.txt
+pip install -e ".[dev]"
 
 # Run
-python image_similarity_checker.py /path/to/images [--threshold 5] [--show-unique] [--output report.txt]
+image-similarity-checker /path/to/images [--threshold 5] [--show-unique] [--output report.txt]
 
-# Lint: must score >= 8.0. pylint is not in requirements.txt.
-pip install pylint
+# Lint: must score >= 8.0
 pylint $(git ls-files '*.py') --fail-under=8.0
 
 # Tests (stdlib unittest)
 python -m unittest
 python -m unittest tests.test_image_similarity_checker.MoveTest.test_rejects_invalid_destinations
 
-# SonarQube scan: runs the tests for coverage, then uploads (needs `pip install coverage`). Commit first: the project version is the HEAD short SHA.
+# SonarQube scan: runs the tests for coverage, then uploads. Commit first: the project version is the HEAD short SHA.
 # Needs SONAR_HOST_URL and SONAR_TOKEN (env, ./.env.sonar or ~/.config/sonarqube/env).
 scripts/sonar.sh
 ```
@@ -30,7 +29,7 @@ The tests mostly drive `main()` through `run_cli` on generated images. CI (`.git
 
 ## Architecture
 
-A single-command CLI. All logic is in `image_similarity_checker.py`; `models/` holds only the default extension list and the `ReportData` namedtuple. `main()` runs a linear pipeline:
+A single-command CLI. All logic is in `image_similarity_checker/cli.py`; `constants.py` and `data_classes.py` next to it hold only the default extension list and the `ReportData` namedtuple. `pyproject.toml` defines the `image-similarity-checker` command and is the only place for dependencies. `main()` runs a linear pipeline:
 
 1. `_validate_and_prepare_args` prints an error and returns `None` on invalid input (`main` then just returns, so the exit code is still 0). Otherwise it returns a positional tuple that `main` unpacks.
 2. `find_images` walks the tree, pruning excluded directories.
