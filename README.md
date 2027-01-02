@@ -23,7 +23,7 @@ A Python script to find and group similar images within a directory using a perc
 ## Requirements
 
 - Python 3.11+
-- Dependencies listed in `requirements.txt` (`Pillow>=13.0.0`, `pillow-heif>=1.9.0`, `numpy`, `scipy`)
+- Dependencies listed in `pyproject.toml`, installed automatically (`Pillow>=13.0.0`, `pillow-heif>=1.9.0`, `numpy`, `scipy`)
 
 > **Security note:** Pillow 13.0.0 fixes several vulnerabilities that can be triggered by crafted image files
 > (e.g. CVE-2026-96639, CVE-2026-112398, CVE-2026-112403). Because this tool opens every image in the scanned
@@ -31,37 +31,44 @@ A Python script to find and group similar images within a directory using a perc
 > The same applies to `pillow-heif`, which decodes HEIC and HEIF files.
 > Pillow 13 requires Python 3.11+, which is why older Python versions are no longer supported.
 >
-> If you installed an earlier version of this project, upgrade with:
-> ```bash
-> pip install -U -r requirements.txt
-> ```
+> To upgrade an existing installation including its dependencies, run `uv tool upgrade image-similarity-checker` or
+> `pipx reinstall image-similarity-checker`, or repeat the pip command below with `-U --upgrade-strategy eager`.
 
 ## Installation
 
-1.  **Clone the repository:**
-    ```bash
-    git clone https://github.com/lxlgarnett/image-similarity-checker.git
-    cd image-similarity-checker
-    ```
+Install the command in its own environment with [uv](https://docs.astral.sh/uv/) or [pipx](https://pipx.pypa.io/):
 
-2.  **Create and activate a virtual environment (recommended):**
-    ```bash
-    python3 -m venv venv  # make sure `python3 --version` is 3.11 or later
-    source venv/bin/activate
-    # On Windows, use: venv\Scripts\activate
-    ```
+```bash
+uv tool install git+https://github.com/lxlgarnett/image-similarity-checker.git
+# or
+pipx install git+https://github.com/lxlgarnett/image-similarity-checker.git
+```
 
-3.  **Install the required packages:**
-    ```bash
-    pip install -r requirements.txt
-    ```
+Or install it into the current virtual environment with pip:
+
+```bash
+pip install git+https://github.com/lxlgarnett/image-similarity-checker.git
+```
+
+All of these provide the `image-similarity-checker` command. After installing with pip, `python -m image_similarity_checker` works as well.
+
+### Development
+
+```bash
+git clone https://github.com/lxlgarnett/image-similarity-checker.git
+cd image-similarity-checker
+python3 -m venv venv  # make sure `python3 --version` is 3.11 or later
+source venv/bin/activate  # on Windows: venv\Scripts\activate
+pip install -e ".[dev]"
+python -m unittest
+```
 
 ## Usage
 
-Run the script by providing the path to the directory you want to scan.
+Run the command with the path to the directory you want to scan.
 
 ```bash
-python image_similarity_checker.py /path/to/your/image_directory
+image-similarity-checker /path/to/your/image_directory
 ```
 
 ### Options
@@ -78,7 +85,7 @@ You can adjust the similarity sensitivity using the `--threshold` flag. This val
 **Default Threshold:** The default value for `--threshold` is `5`.
 
 ```bash
-python image_similarity_checker.py /path/to/your/images --threshold 3
+image-similarity-checker /path/to/your/images --threshold 3
 ```
 
 Additional configuration flags allow you to control how the perceptual hash is generated:
@@ -102,25 +109,25 @@ Additional configuration flags allow you to control how the perceptual hash is g
 Example with custom hash parameters:
 
 ```bash
-python image_similarity_checker.py /path/to/your/images --hash-size 12 --highfreq-factor 5 --extensions .jpg .png
+image-similarity-checker /path/to/your/images --hash-size 12 --highfreq-factor 5 --extensions .jpg .png
 ```
 
 To also list images that did not meet the similarity threshold, include `--show-unique`:
 
 ```bash
-python image_similarity_checker.py /path/to/your/images --show-unique
+image-similarity-checker /path/to/your/images --show-unique
 ```
 
 To move each group of similar images into its own folder for review:
 
 ```bash
-python image_similarity_checker.py /path/to/your/images --move-to /path/to/similar_images
+image-similarity-checker /path/to/your/images --move-to /path/to/similar_images
 ```
 
 ## Example Output
 
 ```
-$ python image_similarity_checker.py ./my_images
+$ image-similarity-checker ./my_images
 Finding images...
 Found 150 images. Calculating hashes...
 Comparing images...

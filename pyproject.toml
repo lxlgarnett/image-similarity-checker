@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "image-similarity-checker"
+version = "0.1.0"
+description = "Finds and groups similar or duplicate images in a directory using perceptual hashing."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Xiaolei Li" }]
+keywords = ["image", "duplicate", "similarity", "perceptual-hash", "phash"]
+classifiers = [
+    "Environment :: Console",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Multimedia :: Graphics",
+]
+# Pillow and pillow-heif parse untrusted files; see the security note in README.md.
+dependencies = [
+    "Pillow>=13.0.0",
+    "pillow-heif>=1.9.0",
+    "numpy",
+    "scipy",
+]
+
+[project.optional-dependencies]
+dev = ["coverage", "pylint"]
+
+[project.scripts]
+image-similarity-checker = "image_similarity_checker.cli:main"
+
+[project.urls]
+Repository = "https://github.com/lxlgarnett/image-similarity-checker"
+Issues = "https://github.com/lxlgarnett/image-similarity-checker/issues"
+
+[tool.setuptools]
+packages = ["image_similarity_checker"]
