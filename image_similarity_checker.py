@@ -3,6 +3,7 @@ Finds and groups similar images in a directory based on perceptual hash.
 """
 import argparse
 from collections import defaultdict
+import hashlib
 import os
 import re
 import shutil
@@ -354,11 +355,49 @@ def _validate_and_prepare_args(args):
     return target_directory, extensions, exclude_paths, output_path, move_dir
 
 
-def _calculate_hashes(image_paths, hash_size, highfreq_factor, log):
+def _find_exact_copies(image_paths):
+    """Finds files with identical content.
+
+    Only files that share their size with another file are read.
+
+    Args:
+        image_paths: A list of paths to image files.
+
+    Returns:
+        A dictionary mapping each redundant copy to the first path with the same
+        content. Files that cannot be read are left out.
+    """
+    paths_by_size = defaultdict(list)
+    for path in image_paths:
+        try:
+            paths_by_size[os.path.getsize(path)].append(path)
+        except OSError:
+            pass  # Hashing the image reports the error.
+
+    copies = {}
+    for paths in paths_by_size.values():
+        if len(paths) < 2:
+            continue
+        first_by_digest = {}
+        for path in paths:
+            try:
+                with open(path, "rb") as f:
+                    digest = hashlib.file_digest(f, "sha256").digest()
+            except OSError:
+                continue
+            first = first_by_digest.setdefault(digest, path)
+            if first != path:
+                copies[path] = first
+    return copies
+
+
+def _calculate_hashes(image_paths, exact_copies, hash_size, highfreq_factor, log):
     """Calculates the perceptual hashes for a list of images.
 
     Args:
         image_paths: A list of paths to image files.
+        exact_copies: A dictionary mapping redundant copies to the path whose
+            result they reuse, which must come earlier in image_paths.
         hash_size: The size of the hash to generate.
         highfreq_factor: The factor for high-frequency components.
         log: A function to log messages.
@@ -374,6 +413,12 @@ def _calculate_hashes(image_paths, hash_size, highfreq_factor, log):
     flat_colors = {}
     thumbnail_size = (hash_size * highfreq_factor,) * 2
     for path in image_paths:
+        original = exact_copies.get(path)
+        if original in hashes:
+            hashes[path] = hashes[original]
+            if original in flat_colors:
+                flat_colors[path] = flat_colors[original]
+            continue
         try:
             with Image.open(path) as image:
                 image = _normalize_image(image)
@@ -478,9 +523,10 @@ def _generate_report(report_data):
                 path_hash = report_data.int_hashes[path]
                 distance = hamming_distance(root_hash, path_hash)
                 similarity = 100 - (distance / report_data.hash_bits * 100)
-                report_data.log(
-                    f"- {similarity:.2f}% similar: {path} ({format_size(path)})"
-                )
+                line = f"- {similarity:.2f}% similar: {path} ({format_size(path)})"
+                if path in report_data.exact_copies:
+                    line += f" [exact copy of {report_data.exact_copies[path]}]"
+                report_data.log(line)
 
     if not similar_groups_found:
         report_data.log("No similar images found with the current threshold.")
@@ -503,6 +549,7 @@ def _generate_report(report_data):
     report_data.log("\n--- Summary ---")
     report_data.log(f"Total images processed: {report_data.all_images_count}")
     report_data.log(f"Similar groups found: {group_count}")
+    report_data.log(f"Exact copies: {len(report_data.exact_copies)}")
     report_data.log(f"Unique images: {len(unique_images)}")
 
 
@@ -550,8 +597,9 @@ def main():
         log("No images found.")
         return
 
+    exact_copies = _find_exact_copies(image_paths)
     hashes, flat_colors = _calculate_hashes(
-        image_paths, args.hash_size, args.highfreq_factor, log
+        image_paths, exact_copies, args.hash_size, args.highfreq_factor, log
     )
 
     groups, int_hashes = _group_images_by_similarity(
@@ -562,6 +610,9 @@ def main():
         groups=groups,
         int_hashes=int_hashes,
         hash_bits=args.hash_size**2,
+        exact_copies={
+            path: original for path, original in exact_copies.items() if path in hashes
+        },
         all_images_count=len(hashes),
         show_unique=args.show_unique,
         output_path=output_path,

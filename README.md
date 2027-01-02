@@ -14,6 +14,7 @@ A Python script to find and group similar images within a directory using a perc
 - **Recursive Search:** Scans a directory and all its subdirectories for images (`.jpg`, `.jpeg`, `.png`, `.bmp`, `.gif`, `.webp`, `.tiff`, `.tif`).
 - **Perceptual Hashing:** Generates a robust "fingerprint" for each image that represents its visual content.
 - **Viewer-like Comparison:** Applies EXIF orientation and flattens transparency before hashing. Images without any brightness detail (e.g., solid colors) are compared by color and only match each other.
+- **Exact Copy Detection:** Marks files whose content is identical (same SHA-256), as opposed to images that merely look the same. Only files of equal size are read for this, and each set of copies is decoded just once.
 - **Similarity Detection:** Compares all images against each other using Hamming distance to find images that are visually similar.
 - **Configurable Threshold:** Allows you to set the sensitivity of the similarity detection with a `--threshold` flag.
 - **Smart Grouping:** All images that are similar to each other (e.g., A is similar to B, and B is similar to C) are collected into a single group.
@@ -68,7 +69,7 @@ You can adjust the similarity sensitivity using the `--threshold` flag. This val
 
 -   **Hamming Distance:** In the context of pHash, Hamming distance quantifies the number of bits that differ between two image hashes. A smaller Hamming distance indicates greater similarity.
 -   **Impact of Threshold:**
-    *   A **lower threshold** (e.g., `0` to `5`) means images must be very close visually to be grouped. `0` will only group identical images.
+    *   A **lower threshold** (e.g., `0` to `5`) means images must be very close visually to be grouped. `0` will only group images with identical hashes.
     *   A **higher threshold** (e.g., `10` or more) will group images with more noticeable visual differences.
     *   Small variations like minor resizing, cropping, or compression often result in Hamming distances between `1` and `5`.
 -   **Choosing a Threshold:** The optimal threshold depends on your specific needs and the types of image variations you want to detect. Experimentation is recommended. A common starting point for finding near-duplicates is a threshold of `5`.
@@ -94,7 +95,8 @@ Additional configuration flags allow you to control how the perceptual hash is g
     numbering continues after the highest one, so folder numbers may differ from the group numbers in the report. It cannot be the scanned directory or one of its parents. Files are only
     moved when this option is given, and the moves are recorded in the `--output` report.
 -   Each image in the report is listed with its file size, which helps when deciding which copy to keep.
--   The report always concludes with a summary showing how many images were processed, how many similar groups were found, and how many images were unique.
+-   A file with the same content as another one is marked with `[exact copy of ...]`. `100.00% similar` without this mark only means that the perceptual hashes match; the files themselves differ.
+-   The report always concludes with a summary showing how many images were processed, how many similar groups were found, how many files are exact copies of another one, and how many images were unique.
 
 Example with custom hash parameters:
 
@@ -126,6 +128,7 @@ Comparing images...
 
 Group 1 (Root: ./my_images/cats/fluffy_cat.jpg):
 - 100.00% similar: ./my_images/cats/fluffy_cat.jpg (2.41 MB)
+- 100.00% similar: ./my_images/archive/fluffy_cat.jpg (2.41 MB) [exact copy of ./my_images/cats/fluffy_cat.jpg]
 - 98.44% similar: ./my_images/archive/cat_pic_2022.jpg (2.38 MB)
 - 96.88% similar: ./my_images/cats/fluffy_cat_small.png (312.50 KB)
 
@@ -133,5 +136,9 @@ Group 2 (Root: ./my_images/landscapes/mountain_view.png):
 - 100.00% similar: ./my_images/landscapes/mountain_view.png (4.07 MB)
 - 99.22% similar: ./my_images/vacation/IMG_4032.jpeg (3.92 MB)
 
-No other similar images found with the current threshold.
+--- Summary ---
+Total images processed: 150
+Similar groups found: 2
+Exact copies: 1
+Unique images: 144
 ```

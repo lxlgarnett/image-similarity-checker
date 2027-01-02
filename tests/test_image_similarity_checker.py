@@ -89,6 +89,67 @@ class ReportTest(CheckerTestCase):
         )
 
 
+class ExactCopyTest(CheckerTestCase):
+    """Tests for detecting files with identical content."""
+
+    def test_report_marks_exact_copies_only(self):
+        """Re-encoded images are similar but not exact copies."""
+        with Image.open(os.path.join(self.images, self.originals[0])) as image:
+            image.save(os.path.join(self.images, "same.bmp"))
+        output = run_cli(self.images)
+        marked = [line for line in output.splitlines() if "[exact copy of " in line]
+        self.assertEqual(len(marked), 1)
+        self.assertRegex(marked[0], r"same\.png \(.*\) \[exact copy of .*same\.png\]$")
+        self.assertRegex(output, r"100\.00% similar: .*same\.bmp \([^)]*\)\n")
+        self.assertIn("Exact copies: 1\n", output)
+
+    def test_exact_copies_are_hashed_once(self):
+        """Copies reuse the perceptual hash of the first file."""
+        with mock.patch.object(
+            checker, "phash_hex", wraps=checker.phash_hex
+        ) as phash:
+            output = run_cli(self.images)
+        self.assertEqual(phash.call_count, 2)
+        self.assertIn("Total images processed: 3", output)
+
+    def test_flat_copies_stay_grouped(self):
+        """Copies of a solid image keep its color for the comparison."""
+        for name in ("flat_1.png", "flat_2.png"):
+            Image.new("RGB", (50, 50), "red").save(os.path.join(self.images, name))
+        output = run_cli(self.images)
+        self.assertIn("Similar groups found: 2", output)
+        self.assertIn("Exact copies: 2\n", output)
+
+    def test_same_size_with_different_content_is_no_copy(self):
+        """The file size alone does not make a copy."""
+        paths = [os.path.join(self.base, name) for name in ("x", "y", "z")]
+        for path, content in zip(paths, (b"abc", b"abd", b"abc")):
+            with open(path, "wb") as f:
+                f.write(content)
+        copies = checker._find_exact_copies(paths)  # pylint: disable=protected-access
+        self.assertEqual(copies, {paths[2]: paths[0]})
+
+    def test_broken_copies_are_all_logged(self):
+        """Identical unreadable files are each reported and not counted."""
+        for name in ("broken_1.png", "broken_2.png"):
+            with open(os.path.join(self.images, name), "wb") as f:
+                f.write(b"not an image")
+        output = run_cli(self.images)
+        self.assertEqual(output.count("Could not process"), 2)
+        self.assertIn("Exact copies: 1\n", output)
+
+    def test_unreadable_files_are_left_out(self):
+        """Errors while looking for copies do not stop the scan."""
+        paths = [os.path.join(self.images, name) for name in self.originals]
+        for function in ("os.path.getsize", "builtins.open"):
+            with self.subTest(function=function):
+                with mock.patch(function, side_effect=PermissionError("denied")):
+                    copies = checker._find_exact_copies(  # pylint: disable=protected-access
+                        paths
+                    )
+                self.assertEqual(copies, {})
+
+
 class HashAccuracyTest(unittest.TestCase):
     """Tests for images that a plain pHash would match or miss wrongly."""
 
@@ -188,8 +249,8 @@ class HashAccuracyTest(unittest.TestCase):
 
     def test_similarity_uses_the_real_number_of_hash_bits(self):
         """Padding bits of odd hash sizes do not inflate the similarity."""
-        for name in ("a.png", "b.png"):
-            make_image(os.path.join(self.images, name), 1)
+        for seed, name in enumerate(("a.png", "b.png")):
+            make_image(os.path.join(self.images, name), seed)
         with mock.patch.object(checker, "phash_hex", side_effect=["000", "001"]):
             output = self.assert_groups(1, "--hash-size", "3")
         self.assertIn("88.89% similar", output)
